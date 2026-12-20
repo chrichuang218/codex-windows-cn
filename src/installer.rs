@@ -13,7 +13,7 @@
 //! Shortcuts / registry / UAC elevation are intentionally NOT here — they
 //! live in their own modules alongside the rest of the Windows-integration goo.
 
-use crate::config::{Config, InstallMode, UpdatePolicy};
+use crate::config::{AppRuntime, Config, InstallMode, UpdatePolicy};
 use crate::dialogs;
 use crate::extract;
 use crate::junction;
@@ -80,6 +80,465 @@ pub fn default_path(mode: InstallMode) -> PathBuf {
             .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\Codex")),
         InstallMode::System => PathBuf::from(r"C:\Program Files\Codex"),
     }
+}
+
+/// Folder name of the assistant when it manages the official package. It is
+/// deliberately different from every portable default so choosing the
+/// official runtime never lands on an existing portable root.
+pub const OFFICIAL_ROOT_DIR: &str = "CodexWindowsCN";
+
+/// Default assistant home for the official runtime: the current user's
+/// `%LOCALAPPDATA%\Programs\CodexWindowsCN`. The wizard may place the
+/// assistant elsewhere ([`resolve_official_root`]); an installed assistant
+/// always works in its own folder. The Windows package itself lives in a
+/// folder managed by Windows and is never touched.
+pub fn official_assistant_root() -> Result<PathBuf> {
+    let base = directories::BaseDirs::new().context("无法定位当前用户的本地应用数据目录")?;
+    Ok(base
+        .data_local_dir()
+        .join("Programs")
+        .join(OFFICIAL_ROOT_DIR))
+}
+
+#[derive(Debug, Clone)]
+pub struct OfficialSetupOptions {
+    pub root: PathBuf,
+    pub create_shortcut: bool,
+    pub create_desktop_shortcut: bool,
+    pub create_assistant_desktop_shortcut: bool,
+    pub register_uninstall: bool,
+}
+
+impl OfficialSetupOptions {
+    /// Only writes files inside `root`: no shortcuts, no registry entry.
+    pub fn files_only(root: PathBuf) -> Self {
+        Self {
+            root,
+            create_shortcut: false,
+            create_desktop_shortcut: false,
+            create_assistant_desktop_shortcut: false,
+            register_uninstall: false,
+        }
+    }
+}
+
+const LAUNCHER_NEW: &str = "codex-launcher.new.exe";
+const LAUNCHER_OLD: &str = "codex-launcher.old.exe";
+
+/// What an entry of an official assistant folder is, by its exact name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfficialRootEntry {
+    /// `updater.json`.
+    Config,
+    /// `official-packages`; inside it a file is the assistant's only by its
+    /// receipt (see `official_package`).
+    Packages,
+    /// `codex-launcher.exe`, or the `.new` / `.old` copies a self-update
+    /// leaves. Setup replaces the first and a later start deletes the other
+    /// two, so they are the assistant's only next to its own config.
+    Launcher,
+    /// A write probe or a launcher queued for restart delete. Never opened
+    /// or written again.
+    Leftover,
+    /// Anything else, including other names that merely start like the
+    /// launcher's: the folder holds someone else's files.
+    Foreign,
+}
+
+fn official_root_entry(name: &str) -> OfficialRootEntry {
+    let lower = name.to_ascii_lowercase();
+    if lower == crate::config::CONFIG_FILENAME {
+        OfficialRootEntry::Config
+    } else if lower == crate::official_package::CACHE_DIR {
+        OfficialRootEntry::Packages
+    } else if [
+        crate::cleanup::LAUNCHER_FILE_NAME,
+        LAUNCHER_NEW,
+        LAUNCHER_OLD,
+    ]
+    .contains(&&*lower)
+    {
+        OfficialRootEntry::Launcher
+    } else if crate::official_location::is_write_check_name(&lower)
+        || crate::cleanup::is_reboot_delete_name(&lower)
+    {
+        OfficialRootEntry::Leftover
+    } else {
+        OfficialRootEntry::Foreign
+    }
+}
+
+/// `path` is the program running now: setting up "over" it copies nothing.
+fn is_running_launcher(path: &Path) -> bool {
+    std::env::current_exe().is_ok_and(|exe| same_file(&exe, path))
+}
+
+/// Refuse roots holding a portable install or files that are not the
+/// assistant's. Returns the existing official config so re-running setup
+/// keeps the user's update preferences.
+///
+/// Only an official `updater.json` makes the launcher files there the
+/// assistant's. Without it a `codex-launcher.exe` is accepted only when it
+/// is the running assistant itself; anyone else's program of that name is
+/// never overwritten. None of the names the assistant writes through may be
+/// a link or junction, so nothing outside the folder is overwritten either.
+pub fn check_official_root(root: &Path) -> Result<Option<Config>> {
+    if !root.exists() {
+        return Ok(None);
+    }
+    anyhow::ensure!(root.is_dir(), "{} 不是文件夹，已停止设置", root.display());
+    anyhow::ensure!(
+        !root.join("versions").exists(),
+        "{} 中已有便携版本，为避免覆盖已停止设置",
+        root.display()
+    );
+    let mut launchers = Vec::new();
+    for entry in std::fs::read_dir(root).with_context(|| format!("无法读取 {}", root.display()))?
+    {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy().into_owned();
+        let kind = official_root_entry(&name);
+        anyhow::ensure!(
+            kind != OfficialRootEntry::Foreign,
+            "{} 中已有其他文件（{name}），为避免覆盖已停止设置",
+            root.display()
+        );
+        anyhow::ensure!(
+            !crate::official_location::is_link(&root.join(&name)),
+            "{} 中的 {name} 是链接或重定向，为保护它指向的文件已停止设置，请换一个位置",
+            root.display()
+        );
+        if kind == OfficialRootEntry::Launcher {
+            launchers.push(name);
+        }
+    }
+    let config_path = root.join(crate::config::CONFIG_FILENAME);
+    if !config_path.exists() {
+        for name in launchers {
+            let path = root.join(&name);
+            let running = name.eq_ignore_ascii_case(crate::cleanup::LAUNCHER_FILE_NAME)
+                && is_running_launcher(&path);
+            anyhow::ensure!(
+                running,
+                "{} 中已有同名程序 {name}，但没有中文助手的设置，无法确认它属于中文助手。为避免覆盖，已停止设置；请换一个位置，或确认这个文件不再需要后自行移走",
+                root.display()
+            );
+        }
+        return Ok(None);
+    }
+    let existing = Config::load(&config_path)
+        .with_context(|| format!("{} 中的配置无法识别，为避免覆盖已停止设置", root.display()))?;
+    anyhow::ensure!(
+        existing.runtime == AppRuntime::Official,
+        "{} 已是便携版安装，为避免覆盖已停止设置",
+        root.display()
+    );
+    Ok(Some(existing))
+}
+
+pub use crate::official_location::Policy as OfficialRootPolicy;
+
+/// Read and check a folder the wizard chose for the official assistant.
+/// Returns the folder as the assistant will use it and, when it already
+/// holds an official setup, that config (its settings are kept).
+pub fn resolve_official_root(
+    text: &str,
+    policy: &OfficialRootPolicy,
+) -> Result<(PathBuf, Option<Config>)> {
+    let root = crate::official_location::parse(text).map_err(anyhow::Error::msg)?;
+    let existing = check_official_location(&root, policy)?;
+    Ok((root, existing))
+}
+
+/// Location rules for an official assistant folder, then
+/// [`check_official_root`] for what is already inside it. A folder inside
+/// another installation of the assistant (portable or official) is refused:
+/// its uninstall and the two sets of entry points would get mixed up.
+pub fn check_official_location(root: &Path, policy: &OfficialRootPolicy) -> Result<Option<Config>> {
+    crate::official_location::check_location(root, policy).map_err(anyhow::Error::msg)?;
+    for ancestor in root.ancestors().skip(1) {
+        let config = ancestor.join(crate::config::CONFIG_FILENAME);
+        if config.is_file() && Config::load(&config).is_ok() {
+            anyhow::bail!(
+                "{} 是另一套中文助手的安装文件夹，不能把官方安装的助手放在其中，请换一个位置",
+                ancestor.display()
+            );
+        }
+    }
+    check_official_root(root)
+}
+
+/// Create the chosen folder if needed and make sure it can be written
+/// without administrator rights. Returns the folders created for it, so an
+/// abandoned choice can be removed with [`release_official_root`].
+pub fn ensure_official_root_writable(root: &Path) -> Result<Vec<PathBuf>> {
+    crate::official_location::ensure_writable(root).map_err(anyhow::Error::msg)
+}
+
+/// The folder suggested after the user picked `picked` in the folder
+/// dialog: the picked folder itself when it is already named
+/// `CodexWindowsCN` or holds an official setup, otherwise a new
+/// `CodexWindowsCN` inside it, so the assistant never spreads its files into
+/// a folder shared with other things.
+pub fn suggest_official_root(picked: &Path) -> PathBuf {
+    let named = picked
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(OFFICIAL_ROOT_DIR));
+    if named || matches!(check_official_root(picked), Ok(Some(_))) {
+        return picked.to_path_buf();
+    }
+    picked.join(OFFICIAL_ROOT_DIR)
+}
+
+/// A folder chosen earlier in the wizard and then replaced by another one:
+/// remove the packages and staging folders the assistant left there (by the
+/// usual ownership rules), then the folders created for that choice if they
+/// are empty. A folder holding a setup (`updater.json`) is left alone, and
+/// nothing someone else put there is deleted.
+pub fn release_official_root(root: &Path, created: &[PathBuf]) -> Vec<PathBuf> {
+    if root.join(crate::config::CONFIG_FILENAME).exists() {
+        return Vec::new();
+    }
+    let mut removed = crate::official_package::prune(root, None);
+    removed.extend(crate::official_location::remove_empty_created(created));
+    removed
+}
+
+/// A Windows entry point official setup may create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OfficialEntry {
+    StartMenu,
+    Desktop,
+    AssistantDesktop,
+    Uninstall,
+}
+
+impl OfficialEntry {
+    pub const ALL: [OfficialEntry; 4] = [
+        OfficialEntry::StartMenu,
+        OfficialEntry::Desktop,
+        OfficialEntry::AssistantDesktop,
+        OfficialEntry::Uninstall,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OfficialEntry::StartMenu => "开始菜单快捷方式",
+            OfficialEntry::Desktop => "ChatGPT 桌面快捷方式",
+            OfficialEntry::AssistantDesktop => "中文助手桌面快捷方式",
+            OfficialEntry::Uninstall => "Windows 卸载入口",
+        }
+    }
+
+    fn requested(self, opts: &OfficialSetupOptions) -> bool {
+        match self {
+            OfficialEntry::StartMenu => opts.create_shortcut,
+            OfficialEntry::Desktop => opts.create_desktop_shortcut,
+            OfficialEntry::AssistantDesktop => opts.create_assistant_desktop_shortcut,
+            OfficialEntry::Uninstall => opts.register_uninstall,
+        }
+    }
+}
+
+/// Entry points already used by another installation, for example an
+/// existing portable assistant's `ChatGPT.lnk`. Official setup keeps them.
+/// An entry that cannot be read is treated as used, never overwritten.
+pub fn official_entry_conflicts(root: &Path) -> Vec<OfficialEntry> {
+    let mode = InstallMode::User;
+    let target = root.join("codex-launcher.exe");
+    let taken_link = |link: Result<Option<PathBuf>>, arguments: &str| match link {
+        Ok(Some(link)) => {
+            link.exists() && !shortcut::is_owned(&link, &target, arguments).unwrap_or(false)
+        }
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    OfficialEntry::ALL
+        .into_iter()
+        .filter(|entry| match entry {
+            OfficialEntry::StartMenu => taken_link(shortcut::link_path(mode), ""),
+            OfficialEntry::Desktop => taken_link(
+                shortcut::desktop_link_path(mode).map(Some),
+                "--launch-latest",
+            ),
+            OfficialEntry::AssistantDesktop => {
+                taken_link(shortcut::assistant_desktop_link_path(mode).map(Some), "")
+            }
+            OfficialEntry::Uninstall => !matches!(
+                registry::owner(mode, AppRuntime::Official, root),
+                Ok(registry::EntryOwner::Missing | registry::EntryOwner::This)
+            ),
+        })
+        .collect()
+}
+
+/// What official setup did with the Windows entry points it was asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfficialSetupReport {
+    pub version: String,
+    /// Requested but already used by another installation; left as is.
+    pub kept: Vec<OfficialEntry>,
+    /// Requested but could not be written.
+    pub failed: Vec<(OfficialEntry, String)>,
+}
+
+impl OfficialSetupReport {
+    /// A short note for the completion screen; `None` when everything asked
+    /// for was created.
+    pub fn note(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.kept.is_empty() {
+            let names: Vec<_> = self.kept.iter().map(|entry| entry.label()).collect();
+            parts.push(format!(
+                "{}已由另一套安装使用，已保留原样",
+                names.join("、")
+            ));
+        }
+        if !self.failed.is_empty() {
+            let names: Vec<_> = self.failed.iter().map(|(entry, _)| entry.label()).collect();
+            // Only the two desktop shortcuts can be recreated from settings.
+            let retry_in_settings = self.failed.iter().all(|(entry, _)| {
+                matches!(
+                    entry,
+                    OfficialEntry::Desktop | OfficialEntry::AssistantDesktop
+                )
+            });
+            parts.push(if retry_in_settings {
+                format!("{}未能创建，可稍后在设置页重试", names.join("、"))
+            } else {
+                format!("{}未能创建", names.join("、"))
+            });
+        }
+        (!parts.is_empty()).then(|| parts.join("；"))
+    }
+}
+
+/// Persist the official choice for an already registered package. Nothing is
+/// downloaded or extracted and no `versions` directory is created.
+///
+/// Windows entry points already used by another installation are kept and
+/// reported, never overwritten; failures are reported instead of shown as
+/// modal errors. The saved config only records an uninstall entry that was
+/// actually written.
+pub fn setup_official(
+    opts: &OfficialSetupOptions,
+    registered_version: &str,
+    on_msg: &dyn Fn(InstallMsg) -> Result<()>,
+) -> Result<OfficialSetupReport> {
+    let requested: Vec<_> = OfficialEntry::ALL
+        .into_iter()
+        .filter(|entry| entry.requested(opts))
+        .collect();
+    let conflicts = if requested.is_empty() {
+        Vec::new()
+    } else {
+        official_entry_conflicts(&opts.root)
+    };
+    setup_official_with(opts, registered_version, &conflicts, on_msg, &mut |entry| {
+        let mode = InstallMode::User;
+        match entry {
+            OfficialEntry::StartMenu => write_start_menu_shortcut(&opts.root, mode),
+            OfficialEntry::Desktop => {
+                create_or_update_desktop_shortcut(&opts.root, mode, AppRuntime::Official, false)
+            }
+            OfficialEntry::AssistantDesktop => {
+                create_or_update_assistant_desktop_shortcut(&opts.root, mode)
+            }
+            OfficialEntry::Uninstall => write_registry(
+                &opts.root,
+                mode,
+                AppRuntime::Official,
+                env!("CARGO_PKG_VERSION"),
+            ),
+        }
+    })
+}
+
+/// [`setup_official`] with the Windows integration supplied by the caller, so
+/// the decision logic can be exercised in an isolated folder without touching
+/// real shortcuts or the registry.
+pub fn setup_official_with(
+    opts: &OfficialSetupOptions,
+    registered_version: &str,
+    conflicts: &[OfficialEntry],
+    on_msg: &dyn Fn(InstallMsg) -> Result<()>,
+    integrate: &mut dyn FnMut(OfficialEntry) -> Result<()>,
+) -> Result<OfficialSetupReport> {
+    anyhow::ensure!(
+        !registered_version.trim().is_empty(),
+        "未读取到官方安装的版本"
+    );
+    emit_progress_detail(on_msg, "Validating", "正在检查助手目录。", None)?;
+    let existing = check_official_root(&opts.root)?;
+    std::fs::create_dir_all(&opts.root)
+        .with_context(|| format!("无法创建助手目录 {}", opts.root.display()))?;
+
+    emit_progress_detail(on_msg, "Finalizing", "正在写入助手和配置。", None)?;
+    let placed = place_official_launcher(&opts.root, existing.is_some())?;
+    let fresh = existing.is_none();
+    let mut cfg = existing.unwrap_or_else(|| Config {
+        install_mode: InstallMode::User,
+        runtime: AppRuntime::Official,
+        current_version: String::new(),
+        update_policy: UpdatePolicy::Always,
+        last_check_unix: None,
+        last_launcher_check_unix: None,
+        suppress_until_unix: None,
+        known_latest: None,
+        skipped_version: None,
+        keep_versions: 1,
+        keep_all_versions: false,
+        fetcher: Fetcher::Direct,
+        use_current_junction: false,
+        register_uninstall: false,
+        known_latest_launcher: None,
+        skipped_launcher_version: None,
+        launcher_suppress_until_unix: None,
+    });
+    cfg.install_mode = InstallMode::User;
+    cfg.runtime = AppRuntime::Official;
+    cfg.current_version = registered_version.to_string();
+    cfg.use_current_junction = false;
+    // A new config starts without an uninstall entry; it is recorded only
+    // once the entry is actually written. Uninstall still checks that the
+    // entry points here before removing it.
+    if let Err(cause) = cfg.save_install(&opts.root) {
+        // A launcher without its config would look like someone else's
+        // program to the next attempt; take back the copy made just now.
+        if fresh && placed {
+            let _ = std::fs::remove_file(opts.root.join(crate::cleanup::LAUNCHER_FILE_NAME));
+        }
+        return Err(cause.context(format!("无法写入 {} 中的助手设置", opts.root.display())));
+    }
+
+    let mut report = OfficialSetupReport {
+        version: cfg.current_version.clone(),
+        ..OfficialSetupReport::default()
+    };
+    let requested: Vec<_> = OfficialEntry::ALL
+        .into_iter()
+        .filter(|entry| entry.requested(opts))
+        .collect();
+    if !requested.is_empty() {
+        emit_progress_detail(on_msg, "Integrating", "正在创建快捷方式和卸载入口。", None)?;
+    }
+    for entry in requested {
+        if conflicts.contains(&entry) {
+            report.kept.push(entry);
+            continue;
+        }
+        match integrate(entry) {
+            Ok(()) if entry == OfficialEntry::Uninstall => {
+                cfg.register_uninstall = true;
+                cfg.save_install(&opts.root)?;
+            }
+            Ok(()) => {}
+            Err(cause) => report.failed.push((entry, format!("{cause:#}"))),
+        }
+    }
+    Ok(report)
 }
 
 /// Synchronous install. Call from a worker thread. `on_msg` is invoked
@@ -163,6 +622,10 @@ fn update_inner(
     // so we must merge it in first or those choices vanish post-update.
     let cfg = Config::load_runtime(root)
         .with_context(|| format!("loading existing config at {}", root.display()))?;
+    anyhow::ensure!(
+        cfg.runtime == AppRuntime::Portable,
+        "官方安装通过“下载更新”交给 Windows 安装，助手不会改为下载便携版"
+    );
 
     let downloads = root.join("downloads");
     std::fs::create_dir_all(&downloads)?;
@@ -266,15 +729,16 @@ fn run_inner(
     post_work_mode: PostWorkMode,
 ) -> Result<String> {
     check_cancel(cancel)?;
+    check_portable_root(&opts.root)?;
     std::fs::create_dir_all(&opts.root)
         .with_context(|| format!("creating install root {}", opts.root.display()))?;
     let downloads = opts.root.join("downloads");
     std::fs::create_dir_all(&downloads)?;
 
-    // --- 1. Download --------------------------------------------------------
+    // --- 1. Download (or copy the selected local package) -------------------
     emit_progress_detail(
         on_msg,
-        "Downloading",
+        download_phase(opts.fetcher),
         &download_start_detail(opts.fetcher),
         None,
     )?;
@@ -288,7 +752,7 @@ fn run_inner(
                 .ok_or_else(|| anyhow::anyhow!("LocalFile fetcher needs a file path"))?;
             let on_msg_clone = BoxedFn(on_msg, cancel);
             store::local_file::from_file(src, &downloads, &mut |done, total| {
-                on_msg_clone.progress_bytes(done, total, None)
+                on_msg_clone.progress_bytes_in(COPYING_PHASE, done, total, None)
             })?
         }
         _ => {
@@ -325,6 +789,7 @@ fn run_inner(
     // --- 4. Write config ----------------------------------------------------
     let cfg = Config {
         install_mode: opts.mode,
+        runtime: AppRuntime::Portable,
         current_version: result.version.clone(),
         update_policy: UpdatePolicy::Always,
         last_check_unix: None,
@@ -409,9 +874,12 @@ fn run_post_install_work(work: PostInstallWork) {
         }
     }
     if work.create_desktop_shortcut {
-        if let Err(e) =
-            create_or_update_desktop_shortcut(&work.root, work.mode, work.use_current_junction)
-        {
+        if let Err(e) = create_or_update_desktop_shortcut(
+            &work.root,
+            work.mode,
+            AppRuntime::Portable,
+            work.use_current_junction,
+        ) {
             eprintln!("warn: desktop shortcut: {e:#}");
             dialogs::error(&format!(
                 "创建 ChatGPT 桌面快捷方式失败：{e:#}\n\n可稍后在中文助手的设置页重试。"
@@ -427,7 +895,7 @@ fn run_post_install_work(work: PostInstallWork) {
         }
     }
     if work.register_uninstall {
-        if let Err(e) = write_registry(&work.root, work.mode, &work.version) {
+        if let Err(e) = write_registry(&work.root, work.mode, AppRuntime::Portable, &work.version) {
             eprintln!("warn: registry uninstall entry: {e:#}");
         }
     }
@@ -475,9 +943,12 @@ fn run_post_update_work(work: PostUpdateWork) {
     }
     match desktop_shortcut_exists(&work.root, work.mode) {
         Ok(true) => {
-            if let Err(e) =
-                create_or_update_desktop_shortcut(&work.root, work.mode, work.use_current_junction)
-            {
+            if let Err(e) = create_or_update_desktop_shortcut(
+                &work.root,
+                work.mode,
+                AppRuntime::Portable,
+                work.use_current_junction,
+            ) {
                 eprintln!("warn: desktop shortcut refresh: {e:#}");
                 dialogs::error(&format!(
                     "更新 ChatGPT 桌面快捷方式失败：{e:#}\n\n可在中文助手的设置页重新创建。"
@@ -510,7 +981,7 @@ fn run_post_update_work(work: PostUpdateWork) {
         }
     }
     if work.register_uninstall {
-        if let Err(e) = write_registry(&work.root, work.mode, &work.version) {
+        if let Err(e) = write_registry(&work.root, work.mode, AppRuntime::Portable, &work.version) {
             eprintln!("warn: registry refresh: {e:#}");
         }
     }
@@ -544,6 +1015,52 @@ fn place_launcher(root: &Path) -> Result<()> {
     std::fs::copy(&src, &dest)
         .with_context(|| format!("copying launcher {} → {}", src.display(), dest.display()))?;
     Ok(())
+}
+
+/// Copy the running launcher to `<root>/codex-launcher.exe` for the official
+/// runtime. `replace` is true only when the folder holds the assistant's own
+/// official config ([`check_official_root`]); otherwise an existing file of
+/// that name, even one that appeared after the check, is never replaced.
+/// Returns whether a copy was written.
+fn place_official_launcher(root: &Path, replace: bool) -> Result<bool> {
+    let src = std::env::current_exe().context("current_exe()")?;
+    let dest = root.join(crate::cleanup::LAUNCHER_FILE_NAME);
+    anyhow::ensure!(
+        !crate::official_location::is_link(&dest),
+        "{} 是链接或重定向，为保护它指向的文件已停止设置",
+        dest.display()
+    );
+    if same_file(&src, &dest) {
+        return Ok(false);
+    }
+    if replace {
+        std::fs::copy(&src, &dest)
+            .with_context(|| format!("无法把助手复制到 {}（{}）", dest.display(), src.display()))?;
+        return Ok(true);
+    }
+    // Claim the name first: this fails if any file (or link) already has it,
+    // then the copy only ever replaces the empty file created here.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+    {
+        Ok(_) => {}
+        Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => anyhow::bail!(
+            "{} 中已有同名程序 {}，但没有中文助手的设置，无法确认它属于中文助手。为避免覆盖，已停止设置；请换一个位置，或确认这个文件不再需要后自行移走",
+            root.display(),
+            crate::cleanup::LAUNCHER_FILE_NAME
+        ),
+        Err(cause) => {
+            return Err(cause).with_context(|| format!("无法创建 {}", dest.display()));
+        }
+    }
+    if let Err(cause) = std::fs::copy(&src, &dest) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(cause)
+            .with_context(|| format!("无法把助手复制到 {}（{}）", dest.display(), src.display()));
+    }
+    Ok(true)
 }
 
 /// Best-effort same-file check that tolerates differing path spellings
@@ -621,6 +1138,7 @@ pub fn remove_start_menu_shortcut(root: &Path, mode: InstallMode) -> Result<()> 
 pub fn create_or_update_desktop_shortcut(
     root: &Path,
     mode: InstallMode,
+    runtime: AppRuntime,
     use_current_junction: bool,
 ) -> Result<()> {
     let link = shortcut::desktop_link_path(mode)?;
@@ -630,16 +1148,18 @@ pub fn create_or_update_desktop_shortcut(
         anyhow::bail!("桌面已存在其他来源的 ChatGPT 快捷方式，为避免覆盖已保留原文件");
     }
     let remove_legacy = shortcut::is_owned(&legacy_link, &target, "--launch-latest")?;
-    let launch_target = crate::versions::resolve_launch_target(root, use_current_junction, None)?;
-    let description = format!("启动最新 {}", launch_target.app_kind.display_name());
-    shortcut::create_or_update(
-        &link,
-        &target,
-        &launch_target.executable,
-        &description,
-        root,
-        "--launch-latest",
-    )?;
+    // The official package path changes with every Store update, so its
+    // shortcut uses the assistant icon and never points at a portable copy.
+    let (icon, description) = match runtime {
+        AppRuntime::Official => (target.clone(), "启动官方安装的 ChatGPT".to_string()),
+        AppRuntime::Portable => {
+            let launch_target =
+                crate::versions::resolve_launch_target(root, use_current_junction, None)?;
+            let description = format!("启动最新 {}", launch_target.app_kind.display_name());
+            (launch_target.executable, description)
+        }
+    };
+    shortcut::create_or_update(&link, &target, &icon, &description, root, "--launch-latest")?;
     if remove_legacy {
         shortcut::remove(&legacy_link)?;
     }
@@ -705,17 +1225,25 @@ pub fn remove_assistant_desktop_shortcut(root: &Path, mode: InstallMode) -> Resu
 }
 
 /// (Re)write the Add/Remove Programs registry entry for the current install.
-fn write_registry(root: &Path, mode: InstallMode, version: &str) -> Result<()> {
+fn write_registry(
+    root: &Path,
+    mode: InstallMode,
+    runtime: AppRuntime,
+    version: &str,
+) -> Result<()> {
     let launcher = root.join("codex-launcher.exe");
     let entry = registry::UninstallEntry {
-        display_name: "Codex Windows 中文助手",
+        display_name: match runtime {
+            AppRuntime::Portable => "Codex Windows 中文助手",
+            AppRuntime::Official => "Codex Windows 中文助手（官方安装）",
+        },
         display_version: version,
         publisher: "chrichuang218",
         install_location: root,
         uninstall_string: format!("\"{}\" --uninstall", launcher.display()),
         display_icon: &launcher,
     };
-    registry::write(mode, &entry)
+    registry::write(mode, runtime, &entry)
 }
 
 fn emit_progress_detail(
@@ -842,11 +1370,37 @@ fn is_retryable_download_error(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Phase of copying a local package: nothing is downloaded then.
+pub const COPYING_PHASE: &str = "Copying";
+
+fn download_phase(fetcher: Fetcher) -> &'static str {
+    match fetcher {
+        Fetcher::LocalFile => COPYING_PHASE,
+        Fetcher::Direct | Fetcher::Winget => "Downloading",
+    }
+}
+
+/// A portable install writes its own launcher and config into the root, so
+/// it must not land on a folder used by an official-runtime assistant.
+pub fn check_portable_root(root: &Path) -> Result<()> {
+    let config_path = root.join(crate::config::CONFIG_FILENAME);
+    if !config_path.is_file() {
+        return Ok(());
+    }
+    match Config::load(&config_path) {
+        Ok(existing) if existing.runtime == AppRuntime::Official => anyhow::bail!(
+            "{} 是官方方式的中文助手目录，为避免覆盖已停止便携安装。请选择其他目录，或先在该助手中卸载。",
+            root.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
 fn download_start_detail(fetcher: Fetcher) -> String {
     match fetcher {
         Fetcher::Direct => "正在解析官方下载地址。".into(),
         Fetcher::Winget => "正在调用 winget 下载 Codex。".into(),
-        Fetcher::LocalFile => "正在复制本地 MSIX 文件。".into(),
+        Fetcher::LocalFile => "正在复制所选的本地安装包，不会修改原文件。".into(),
     }
 }
 
@@ -863,6 +1417,16 @@ struct BoxedFn<'a>(&'a dyn Fn(InstallMsg) -> Result<()>, Option<&'a AtomicBool>)
 
 impl BoxedFn<'_> {
     fn progress_bytes(&self, done: u64, total: Option<u64>, attempt: Option<u32>) -> Result<()> {
+        self.progress_bytes_in("Downloading", done, total, attempt)
+    }
+
+    fn progress_bytes_in(
+        &self,
+        phase: &str,
+        done: u64,
+        total: Option<u64>,
+        attempt: Option<u32>,
+    ) -> Result<()> {
         check_cancel(self.1)?;
         let frac = total
             .filter(|t| *t > 0)
@@ -876,7 +1440,7 @@ impl BoxedFn<'_> {
             None => detail,
         };
         (self.0)(InstallMsg::ProgressDetail {
-            phase: "Downloading".into(),
+            phase: phase.into(),
             detail,
             progress: frac,
         })
@@ -916,6 +1480,35 @@ mod tests {
     use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn official_root_entries_are_recognised_by_exact_name_only() {
+        use OfficialRootEntry::*;
+        for (name, kind) in [
+            ("updater.json", Config),
+            ("UPDATER.JSON", Config),
+            ("official-packages", Packages),
+            ("codex-launcher.exe", Launcher),
+            ("Codex-Launcher.EXE", Launcher),
+            ("codex-launcher.new.exe", Launcher),
+            ("codex-launcher.old.exe", Launcher),
+            ("codex-launcher.write-check-12-345.tmp", Leftover),
+            ("codex-launcher.exe.42-7.pending-delete", Leftover),
+            ("codex-launcher", Foreign),
+            ("codex-launcher-notes.txt", Foreign),
+            ("codex-launcher.exe.bak", Foreign),
+            ("codex-launcher (1).exe", Foreign),
+            ("codex-launcher.write-check-x.tmp", Foreign),
+            ("codex-launcher.exe.pending-delete", Foreign),
+            ("codex-launcher.exe.1-x.pending-delete", Foreign),
+            ("versions", Foreign),
+        ] {
+            assert_eq!(official_root_entry(name), kind, "{name}");
+        }
+        assert!(crate::cleanup::is_reboot_delete_name(
+            &crate::cleanup::reboot_delete_name(42, 7)
+        ));
+    }
 
     fn response_error(response: &'static [u8]) -> anyhow::Error {
         response_error_with(response, |mut response| {

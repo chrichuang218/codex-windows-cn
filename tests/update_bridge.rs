@@ -1,11 +1,12 @@
 use codex_windows_cn::bridge::{
-    apply_update_action, install_event_from_msg, update_event_from_msg,
-    update_status_from_decision, UpdateAction, UpdateEvent, UpdateEventKind, UpdateStatusKind,
+    apply_update_action, install_event_from_msg, official_update_status_from_decision,
+    update_event_from_msg, update_status_from_decision, UpdateAction, UpdateEvent, UpdateEventKind,
+    UpdateStatusKind,
 };
 use codex_windows_cn::config::{Config, InstallMode, UpdatePolicy};
 use codex_windows_cn::installer::InstallMsg;
 use codex_windows_cn::store::Fetcher;
-use codex_windows_cn::updater::UpdateDecision;
+use codex_windows_cn::updater::{decision_from_lookup, UpdateDecision};
 
 #[test]
 fn update_available_decision_becomes_chinese_status_with_user_actions() {
@@ -35,6 +36,22 @@ fn update_available_decision_becomes_chinese_status_with_user_actions() {
 }
 
 #[test]
+fn portable_update_skip_reasons_do_not_expose_config_keys() {
+    for reason in [
+        "update_policy = never",
+        "within cooldown",
+        "suppressed for ~1d",
+        "version 123 skipped by user",
+    ] {
+        let status = update_status_from_decision(UpdateDecision::Skipped {
+            reason: reason.into(),
+        });
+        assert!(!status.message.is_ascii());
+        assert!(!status.message.contains("启动器"));
+    }
+}
+
+#[test]
 fn update_error_decision_becomes_non_blocking_chinese_status() {
     let status = update_status_from_decision(UpdateDecision::Error("network failed".into()));
 
@@ -42,6 +59,68 @@ fn update_error_decision_becomes_non_blocking_chinese_status() {
     assert_eq!(status.title, "检查更新失败");
     assert_eq!(status.message, "network failed");
     assert!(status.actions.is_empty());
+}
+
+/// A failed lookup on Microsoft's servers, through the same steps as the
+/// real check: lookup result, decision, then the portable or official status.
+fn failed_lookup(chain: &str) -> UpdateDecision {
+    decision_from_lookup(&test_config(), Err(anyhow::anyhow!(chain.to_string())))
+}
+
+#[test]
+fn microsoft_check_failures_name_the_cause_without_urls_or_the_raw_chain() {
+    let cases = [
+        // Unreachable proxy (official overview, 0.1.25 retest).
+        (
+            "DisplayCatalog lookup failed: error sending request for url (https://displaycatalog.mp.microsoft.com/v7.0/products/9PLM9XGG6VKS?market=US&languages=en-US): client error (Connect): tunnel error: failed to create underlying connection: tcp connect error: 由于目标计算机积极拒绝，无法连接。 (os error 10061)",
+            "无法连接代理服务器（错误 10061）",
+        ),
+        // First check timing out (portable overview, retest).
+        (
+            "FE3 GetCookie failed: error sending request for url (https://fe3.delivery.mp.microsoft.com/ClientWebService/client.asmx): client error (Connect): operation timed out",
+            "连接微软服务器超时",
+        ),
+    ];
+    for (chain, reason) in cases {
+        let expected = format!("暂时无法从微软服务器获取版本信息，不影响启动：{reason}");
+        let decision = failed_lookup(chain);
+        let portable = update_status_from_decision(decision.clone());
+        let official = official_update_status_from_decision(decision);
+        for status in [&portable, &official] {
+            assert_eq!(status.kind, UpdateStatusKind::Error);
+            assert_eq!(status.title, "检查更新失败");
+            assert_eq!(status.message, expected);
+            assert!(status.actions.is_empty());
+            for raw in [
+                "http",
+                "microsoft.com",
+                "failed",
+                "error sending",
+                "client error",
+            ] {
+                assert!(!status.message.contains(raw), "{}", status.message);
+            }
+        }
+    }
+}
+
+#[test]
+fn official_status_shows_other_errors_as_worded_without_describing_them_again() {
+    // Already Chinese, not from Microsoft's servers: kept word for word.
+    let local = "无法确认官方安装的版本：读取注册信息失败";
+    let status = official_update_status_from_decision(UpdateDecision::Error(local.into()));
+    assert_eq!(status.message, local);
+
+    let unavailable = official_update_status_from_decision(UpdateDecision::Unavailable {
+        current: "26.1215.4371.0".into(),
+        latest: "26.1215.5372.0".into(),
+        observed: "26.1215.4371.0".into(),
+        product_name: "Codex".into(),
+    });
+    assert_eq!(
+        unavailable.message,
+        "此前发现版本 26.1215.5372.0，本次仅获取到 26.1215.4371.0，请稍后重新检查。"
+    );
 }
 
 #[test]
@@ -55,7 +134,7 @@ fn update_worker_messages_are_reported_as_chinese_events() {
         UpdateEvent {
             kind: UpdateEventKind::Done,
             title: "更新完成".into(),
-            detail: "已更新官方桌面应用到 1.2.0".into(),
+            detail: "已更新便携版到 1.2.0".into(),
             progress: Some(1.0),
             version: Some("1.2.0".into()),
             message: None,
@@ -156,6 +235,7 @@ fn update_defer_action_preserves_existing_config_semantics() {
 fn test_config() -> Config {
     Config {
         install_mode: InstallMode::User,
+        runtime: codex_windows_cn::config::AppRuntime::Portable,
         current_version: "1.0.0".into(),
         update_policy: UpdatePolicy::Daily,
         last_check_unix: None,

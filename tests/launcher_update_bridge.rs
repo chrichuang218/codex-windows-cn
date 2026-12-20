@@ -7,7 +7,8 @@ use codex_windows_cn::config::{Config, InstallMode, UpdatePolicy};
 use codex_windows_cn::launcher_update::LauncherUpdateMsg;
 use codex_windows_cn::store::Fetcher;
 use codex_windows_cn::updater::{
-    LauncherDecision, LAUNCHER_LATEST_API, LAUNCHER_LATEST_RELEASE_URL, LAUNCHER_REPO,
+    launcher_decision_from_tag, LauncherDecision, LAUNCHER_LATEST_API, LAUNCHER_LATEST_RELEASE_URL,
+    LAUNCHER_REPO,
 };
 
 #[test]
@@ -68,6 +69,44 @@ fn launcher_update_available_decision_becomes_chinese_status_with_actions() {
             LauncherUpdateAction::SnoozeSevenDays,
             LauncherUpdateAction::Never,
         ]
+    );
+}
+
+#[test]
+fn local_build_newer_than_github_still_reports_its_own_version() {
+    // A 0.1.25 build checked while GitHub still lists v0.1.24.
+    let decision = launcher_decision_from_tag("0.1.25", "v0.1.24");
+    assert_eq!(
+        decision,
+        LauncherDecision::UpToDate {
+            current: "0.1.25".into(),
+            latest: "0.1.24".into(),
+        }
+    );
+    let status = launcher_update_status_from_decision(decision);
+    assert_eq!(status.kind, LauncherUpdateStatusKind::UpToDate);
+    assert_eq!(status.current_version.as_deref(), Some("0.1.25"));
+    assert_eq!(status.latest_version.as_deref(), Some("0.1.24"));
+    assert_eq!(status.message, "当前启动器版本 0.1.25");
+    assert!(status.actions.is_empty());
+}
+
+#[test]
+fn launcher_tag_comparison_keeps_current_and_latest_apart() {
+    assert_eq!(
+        launcher_decision_from_tag("0.1.25", "v0.1.25"),
+        LauncherDecision::UpToDate {
+            current: "0.1.25".into(),
+            latest: "0.1.25".into(),
+        }
+    );
+    assert_eq!(
+        launcher_decision_from_tag("0.1.24", "v0.1.25"),
+        LauncherDecision::Available {
+            current: "0.1.24".into(),
+            latest: "0.1.25".into(),
+            release_url: format!("https://github.com/{LAUNCHER_REPO}/releases/tag/v0.1.25"),
+        }
     );
 }
 
@@ -176,6 +215,7 @@ fn launcher_update_defer_action_preserves_existing_config_semantics() {
 fn test_config() -> Config {
     Config {
         install_mode: InstallMode::User,
+        runtime: codex_windows_cn::config::AppRuntime::Portable,
         current_version: "1.0.0".into(),
         update_policy: UpdatePolicy::Daily,
         last_check_unix: None,

@@ -9,10 +9,12 @@ use codex_windows_cn::{
         UninstallEvent, UninstallStart, UninstallStatus, UpdateAction, UpdateActionResult,
         UpdateStart, UpdateStatus, VersionActionResult, VersionInventory, VersionSettingsRequest,
     },
-    config::{Config, InstallMode},
+    cleanup,
+    config::{AppRuntime, Config, InstallMode},
     dialogs, elevate,
     elevated_progress::{ProgressReader, ProgressWriter},
-    installer, launcher_update, mode, proxy, uninstall, updater, versions,
+    installer, launcher_update, mode, official_install, official_location, official_package,
+    package_runtime, path_dialog, proxy, registry, safety, uninstall, updater, versions,
     window_size::{self, Size, WindowSizeInput},
 };
 use serde::{Deserialize, Serialize};
@@ -43,6 +45,11 @@ static LAUNCHER_UPDATE_EVENT: OnceLock<Mutex<Option<bridge::LauncherUpdateEvent>
 static LAUNCHER_RESTART_EXE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static UNINSTALL_EVENT: OnceLock<Mutex<Option<UninstallEvent>>> = OnceLock::new();
 static RUNTIME_CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// Latest package job event and the folder the job worked in.
+static OFFICIAL_PACKAGE_EVENT: OnceLock<Mutex<Option<(PathBuf, official_install::PackageEvent)>>> =
+    OnceLock::new();
+static OFFICIAL_PACKAGE_CANCEL: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+static OFFICIAL_CHOSEN_ROOTS: OnceLock<Mutex<Vec<ChosenRoot>>> = OnceLock::new();
 
 #[cfg(windows)]
 struct SingleInstanceGuard(HANDLE);
@@ -76,6 +83,15 @@ fn uninstall_event_state() -> &'static Mutex<Option<UninstallEvent>> {
     UNINSTALL_EVENT.get_or_init(|| Mutex::new(None))
 }
 
+fn official_package_event_state(
+) -> &'static Mutex<Option<(PathBuf, official_install::PackageEvent)>> {
+    OFFICIAL_PACKAGE_EVENT.get_or_init(|| Mutex::new(None))
+}
+
+fn official_package_cancel_state() -> &'static Mutex<Option<Arc<AtomicBool>>> {
+    OFFICIAL_PACKAGE_CANCEL.get_or_init(|| Mutex::new(None))
+}
+
 fn runtime_config_lock() -> &'static Mutex<()> {
     RUNTIME_CONFIG_LOCK.get_or_init(|| Mutex::new(()))
 }
@@ -100,6 +116,17 @@ fn publish_update_event(app: &tauri::AppHandle, event: bridge::UpdateEvent) {
     let _ = app.emit("update://event", event);
 }
 
+fn publish_official_package_event(
+    app: &tauri::AppHandle,
+    root: &Path,
+    event: official_install::PackageEvent,
+) {
+    if let Ok(mut current) = official_package_event_state().lock() {
+        *current = Some((root.to_path_buf(), event.clone()));
+    }
+    let _ = app.emit("official-package://event", event);
+}
+
 fn publish_uninstall_event(app: &tauri::AppHandle, event: UninstallEvent) {
     if let Ok(mut current) = uninstall_event_state().lock() {
         *current = Some(event.clone());
@@ -120,6 +147,8 @@ fn installer_defaults() -> InstallerDefaults {
 #[tauri::command]
 fn start_install(app: tauri::AppHandle, request: InstallRequest) -> Result<InstallStart, String> {
     let options = bridge::install_options_from_request(request.clone())?;
+    // Completion events describe this target, not the installer's folder.
+    let target = options.root.clone();
     let needs_elevation =
         matches!(request.mode, BridgeInstallMode::System) && !elevate::is_elevated();
 
@@ -148,13 +177,13 @@ fn start_install(app: tauri::AppHandle, request: InstallRequest) -> Result<Insta
                 ),
                 &result_path,
                 "系统安装",
-                |msg| publish_install_event(&app, bridge::install_event_from_msg(msg)),
+                |msg| publish_install_event(&app, bridge::install_event_for_root(&target, msg)),
             );
             let _ = std::fs::remove_file(&request_path);
             let _ = std::fs::remove_file(&result_path);
             let event = match result {
                 Ok(version) => {
-                    bridge::install_event_from_msg(installer::InstallMsg::Done { version })
+                    bridge::install_event_for_root(&target, installer::InstallMsg::Done { version })
                 }
                 Err(message) => {
                     bridge::install_event_from_msg(installer::InstallMsg::Error(message))
@@ -175,7 +204,7 @@ fn start_install(app: tauri::AppHandle, request: InstallRequest) -> Result<Insta
 
     std::thread::spawn(move || {
         installer::run_cancellable(options, cancel, move |msg| {
-            let event = bridge::install_event_from_msg(msg);
+            let event = bridge::install_event_for_root(&target, msg);
             publish_install_event(&app, event);
         });
         if let Ok(mut current) = install_cancel_state().lock() {
@@ -187,6 +216,482 @@ fn start_install(app: tauri::AppHandle, request: InstallRequest) -> Result<Insta
         accepted: true,
         cancellable: true,
     })
+}
+
+/// The official runtime needs a package Windows already registered. Setup only
+/// installs the assistant beside it, in the folder chosen in the wizard;
+/// nothing is downloaded or extracted.
+#[tauri::command]
+fn start_official_setup(
+    app: tauri::AppHandle,
+    request: bridge::OfficialSetupRequest,
+) -> Result<InstallStart, String> {
+    let root = official_root(request.root.as_deref())?;
+    if let Ok(mut current) = install_event_state().lock() {
+        *current = None;
+    }
+    if let Ok(mut current) = install_cancel_state().lock() {
+        *current = None;
+    }
+    std::thread::spawn(move || {
+        let report = |msg| {
+            publish_install_event(&app, bridge::install_event_from_msg(msg));
+            Ok(())
+        };
+        let result = (|| -> Result<installer::OfficialSetupReport, String> {
+            let _ = report(installer::InstallMsg::Phase {
+                phase: "Detecting".into(),
+                detail: "正在读取 Windows 应用注册信息。".into(),
+            });
+            let package = package_runtime::detect()
+                .map_err(|cause| format!("无法确认 Windows 中的官方安装：{cause:#}"))?
+                .ok_or_else(|| bridge::OFFICIAL_NOT_REGISTERED.to_string())?;
+            if root.chosen {
+                prepare_chosen_root(&root.path)?;
+            }
+            let options = bridge::official_setup_options(root.path.clone(), &request);
+            installer::setup_official(&options, &package.version, &report)
+                .map_err(|cause| format!("{cause:#}"))
+        })();
+        let event = match result {
+            Ok(report) => {
+                if root.chosen {
+                    release_other_chosen_roots(&root.path);
+                }
+                bridge::official_setup_done_event(report)
+            }
+            Err(message) => bridge::install_event_from_msg(installer::InstallMsg::Error(message)),
+        };
+        publish_install_event(&app, event);
+    });
+    Ok(InstallStart {
+        accepted: true,
+        cancellable: false,
+    })
+}
+
+/// File picker for the portable installer's local MSIX option.
+#[tauri::command]
+async fn pick_local_msix() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        path_dialog::pick_msix_file()
+            .map(|path| path.map(|path| path.to_string_lossy().into_owned()))
+            .map_err(|cause| format!("无法打开文件选择窗口：{cause:#}"))
+    })
+    .await
+    .map_err(|cause| format!("文件选择任务失败：{cause}"))?
+}
+
+/// Check a folder typed in the wizard. Returns it as the assistant will use
+/// it; nothing is created or written.
+#[tauri::command]
+async fn check_official_root_path(root: String) -> Result<bridge::OfficialRootChoice, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (path, existing) = installer::resolve_official_root(&root, &official_root_policy())
+            .map_err(|cause| format!("{cause:#}"))?;
+        let is_default = installer::official_assistant_root()
+            .is_ok_and(|default| official_location::same(&default, &path));
+        Ok(bridge::OfficialRootChoice {
+            root: path.to_string_lossy().into_owned(),
+            is_default,
+            existing: existing.is_some(),
+        })
+    })
+    .await
+    .map_err(|cause| format!("检查助手安装位置任务失败：{cause}"))?
+}
+
+/// Windows folder dialog for the assistant's location, opened at the folder
+/// currently typed (or its nearest existing parent).
+#[tauri::command]
+async fn pick_official_root(current: Option<String>) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let start = current
+            .as_deref()
+            .and_then(|text| official_location::parse(text).ok())
+            .and_then(|path| {
+                path.ancestors()
+                    .find(|dir| dir.is_dir())
+                    .map(Path::to_path_buf)
+            });
+        let picked = path_dialog::pick_folder(start.as_deref(), "选择助手安装位置")
+            .map_err(|cause| format!("无法打开文件夹选择窗口：{cause:#}"))?;
+        Ok(picked.map(|dir| {
+            installer::suggest_official_root(&dir)
+                .to_string_lossy()
+                .into_owned()
+        }))
+    })
+    .await
+    .map_err(|cause| format!("文件夹选择任务失败：{cause}"))?
+}
+
+/// The folder an official command works in.
+struct OfficialRoot {
+    path: PathBuf,
+    /// Chosen in the installer wizard, not the running assistant's own folder.
+    chosen: bool,
+}
+
+/// An installed official assistant always works in its own folder, whatever
+/// the window sent. The installer works in the folder chosen in the wizard,
+/// checked again on every call; without one nothing is read or written, so
+/// the default folder is never used behind the user's back.
+fn official_root(requested: Option<&str>) -> Result<OfficialRoot, String> {
+    let here = mode::install_root().map_err(|cause| format!("无法读取助手所在目录：{cause:#}"))?;
+    if let Ok(cfg) = Config::load_runtime(&here) {
+        return match cfg.runtime {
+            AppRuntime::Official => Ok(OfficialRoot {
+                path: here,
+                chosen: false,
+            }),
+            AppRuntime::Portable => Err("便携版安装不使用官方安装包".into()),
+        };
+    }
+    let text = requested
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "请先选择助手安装位置".to_string())?;
+    let (path, _) = installer::resolve_official_root(text, &official_root_policy())
+        .map_err(|cause| format!("{cause:#}"))?;
+    Ok(OfficialRoot { path, chosen: true })
+}
+
+fn official_root_policy() -> installer::OfficialRootPolicy {
+    let default_root = installer::official_assistant_root().unwrap_or_default();
+    safety::official_root_policy(default_root, elevate::is_elevated())
+}
+
+/// A folder the wizard wrote into during this run, with the folders it
+/// created for it.
+struct ChosenRoot {
+    path: PathBuf,
+    created: Vec<PathBuf>,
+}
+
+fn official_chosen_roots() -> &'static Mutex<Vec<ChosenRoot>> {
+    OFFICIAL_CHOSEN_ROOTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Create the wizard's folder if needed and check that it can be written
+/// without administrator rights; remember it so it can be cleaned up if the
+/// user finishes setup somewhere else.
+fn prepare_chosen_root(root: &Path) -> Result<(), String> {
+    let created =
+        installer::ensure_official_root_writable(root).map_err(|cause| format!("{cause:#}"))?;
+    if let Ok(mut roots) = official_chosen_roots().lock() {
+        match roots
+            .iter_mut()
+            .find(|known| official_location::same(&known.path, root))
+        {
+            Some(known) => known.created.extend(created),
+            None => roots.push(ChosenRoot {
+                path: root.to_path_buf(),
+                created,
+            }),
+        }
+    }
+    Ok(())
+}
+
+/// Setup finished in `kept`: the other folders chosen during this run lose
+/// the packages and empty folders the assistant left there.
+fn release_other_chosen_roots(kept: &Path) {
+    let Ok(mut roots) = official_chosen_roots().lock() else {
+        return;
+    };
+    for known in roots.drain(..) {
+        if !official_location::same(&known.path, kept) {
+            installer::release_official_root(&known.path, &known.created);
+        }
+    }
+}
+
+// -- Official package: download or take over, verify, hand to Windows -----
+
+/// Windows side of [`official_install::PackageEnv`].
+struct WindowsPackageEnv;
+
+impl official_install::PackageEnv for WindowsPackageEnv {
+    fn registered(&self) -> anyhow::Result<Option<String>> {
+        Ok(package_runtime::detect()?.map(|package| package.version))
+    }
+
+    fn architectures(&self) -> &'static [&'static str] {
+        official_package::platform_architectures()
+    }
+
+    fn signature(&self) -> &dyn official_package::SignatureCheck {
+        &official_package::WindowsTrust
+    }
+
+    fn download(
+        &self,
+        dir: &Path,
+        accept: &dyn Fn(&str) -> anyhow::Result<()>,
+        progress: &mut dyn FnMut(u64, Option<u64>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<PathBuf> {
+        codex_windows_cn::store::download_latest_if(
+            codex_windows_cn::store::PRODUCT_ID_CODEX,
+            dir,
+            accept,
+            progress,
+        )
+        .map(|result| result.msix_path)
+    }
+
+    fn app_installer_available(&self) -> bool {
+        official_package::app_installer_available().unwrap_or(false)
+    }
+
+    fn can_elevate(&self) -> bool {
+        official_package::can_elevate_same_user()
+    }
+
+    fn launch_app_installer(&self, path: &Path) -> Result<(), u32> {
+        official_package::launch_app_installer(path)
+            .map(|_| ())
+            .map_err(|error| error.code().0 as u32)
+    }
+
+    fn deploy_elevated(
+        &self,
+        package: &official_package::VerifiedPackage,
+    ) -> Result<official_install::ElevatedDeploy, String> {
+        run_official_deploy(package)
+    }
+
+    fn pause(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Frees the job slot when the worker ends, and reports a failure instead of
+/// leaving the window on "working" if it ended by panicking.
+struct OfficialPackageJob(tauri::AppHandle, PathBuf);
+
+impl Drop for OfficialPackageJob {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            publish_official_package_event(
+                &self.0,
+                &self.1,
+                official_install::PackageEvent::failed(
+                    "处理安装包时出现内部错误，没有安装任何内容，请重试".into(),
+                    None,
+                ),
+            );
+        }
+        if let Ok(mut current) = official_package_cancel_state().lock() {
+            *current = None;
+        }
+    }
+}
+
+fn official_package_job_running() -> bool {
+    official_package_cancel_state()
+        .lock()
+        .map(|current| current.is_some())
+        .unwrap_or(true)
+}
+
+/// Download from Microsoft or take over a picked file, then verify it.
+/// Nothing is installed; the result is a verified file waiting for the user.
+#[tauri::command]
+fn start_official_package(
+    app: tauri::AppHandle,
+    source: official_install::PackageSource,
+    root: Option<String>,
+) -> Result<bool, String> {
+    let root = official_root(root.as_deref())?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut current = official_package_cancel_state()
+            .lock()
+            .map_err(|_| "安装包任务状态已损坏，请重启中文助手".to_string())?;
+        if current.is_some() {
+            return Err("正在处理安装包，请等它完成或先取消".into());
+        }
+        *current = Some(cancel.clone());
+    }
+    // The wizard's folder may not exist yet; it is created (and checked to
+    // be writable without administrator rights) before anything is saved.
+    let prepared = if root.chosen {
+        prepare_chosen_root(&root.path)
+    } else {
+        installer::check_official_root(&root.path)
+            .map(|_| ())
+            .map_err(|cause| format!("{cause:#}"))
+    };
+    if let Err(message) = prepared {
+        if let Ok(mut current) = official_package_cancel_state().lock() {
+            *current = None;
+        }
+        return Err(message);
+    }
+    let root = root.path;
+    publish_official_package_event(
+        &app,
+        &root,
+        official_install::PackageEvent::working(
+            official_install::PackagePhase::Checking,
+            "正在读取 Windows 中的版本",
+        ),
+    );
+    std::thread::spawn(move || {
+        let _job = OfficialPackageJob(app.clone(), root.clone());
+        let last =
+            official_install::prepare(&root, &source, &WindowsPackageEnv, &cancel, &mut |event| {
+                publish_official_package_event(&app, &root, event)
+            });
+        publish_official_package_event(&app, &root, last);
+    });
+    Ok(true)
+}
+
+/// Latest job event for this folder, or a verified package left there from
+/// an earlier run. A finished "ready" event is recomputed so it never
+/// outlives the file or a registration that has since caught up; an event
+/// from a job in another folder the wizard chose earlier is never shown.
+#[tauri::command]
+async fn official_package_status(
+    root: Option<String>,
+) -> Result<Option<official_install::PackageEvent>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = official_root(root.as_deref())?.path;
+        let current = official_package_event_state()
+            .lock()
+            .ok()
+            .and_then(|current| current.clone());
+        if let Some((event_root, event)) = current {
+            if official_location::same(&event_root, &root)
+                && event.kind != official_install::PackageEventKind::Ready
+            {
+                return Ok(Some(event));
+            }
+        }
+        Ok(official_install::cached_status(&root, &WindowsPackageEnv))
+    })
+    .await
+    .map_err(|cause| format!("读取安装包状态失败：{cause}"))?
+}
+
+/// After Windows reports the installed version: remove the assistant's own
+/// packages that are not newer. Never runs as part of reading the status.
+#[tauri::command]
+async fn forget_installed_official_packages(root: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = official_root(root.as_deref())?.path;
+        official_install::forget_installed(&root, &WindowsPackageEnv);
+        Ok(())
+    })
+    .await
+    .map_err(|cause| format!("清理安装包失败：{cause}"))?
+}
+
+#[tauri::command]
+fn cancel_official_package() -> Result<bool, String> {
+    let Some(cancel) = official_package_cancel_state()
+        .lock()
+        .ok()
+        .and_then(|current| current.clone())
+    else {
+        return Ok(false);
+    };
+    cancel.store(true, Ordering::SeqCst);
+    Ok(true)
+}
+
+/// Hand the verified package to Windows on the user's explicit request.
+/// Whether it took effect is confirmed afterwards from the registration.
+#[tauri::command]
+async fn install_official_package(
+    method: official_package::InstallMethod,
+    root: Option<String>,
+) -> Result<official_install::InstallResult, String> {
+    if official_package_job_running() {
+        return Err("正在处理安装包，请等它完成后再安装".into());
+    }
+    if let Ok(mut current) = official_package_event_state().lock() {
+        *current = None;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = official_root(root.as_deref())?.path;
+        Ok(official_install::install(&root, method, &WindowsPackageEnv))
+    })
+    .await
+    .map_err(|cause| format!("安装任务失败：{cause}"))?
+}
+
+/// Folder with the verified file and its receipt, for handing over to IT.
+#[tauri::command]
+fn open_official_package_folder(root: Option<String>) -> Result<(), String> {
+    let root = official_root(root.as_deref())?.path;
+    let dir = official_package::cache_dir(&root);
+    if !dir.is_dir() {
+        return Err("还没有已校验的安装包".into());
+    }
+    shell_open(&dir.to_string_lossy(), "无法打开安装包所在文件夹")
+}
+
+/// Run the administrator helper for this account and return what Windows'
+/// package manager said. The helper copies and verifies the file again.
+fn run_official_deploy(
+    package: &official_package::VerifiedPackage,
+) -> Result<official_install::ElevatedDeploy, String> {
+    let user_sid = official_package::current_user_sid().map_err(|cause| format!("{cause:#}"))?;
+    let request = official_install::DeployRequest {
+        path: package.path.clone(),
+        sha256: package.sha256.clone(),
+        user_sid,
+    };
+    let request_path = elevated_temp_path("official-deploy-request");
+    let result_path = elevated_temp_path("official-deploy-result");
+    let raw = serde_json::to_vec(&request).map_err(|cause| format!("准备安装请求失败：{cause}"))?;
+    std::fs::write(&request_path, raw).map_err(|cause| format!("写入安装请求失败：{cause}"))?;
+    let args = format!(
+        "--deploy-official-package {} {}",
+        quote_cli_path(&request_path),
+        quote_cli_path(&result_path)
+    );
+    let outcome = match elevate::respawn_elevated_wait(&args) {
+        Err(cause) => {
+            let text = format!("{cause:#}");
+            // ERROR_CANCELLED: the user declined the UAC prompt.
+            let detail = if text.contains("0x800704C7") {
+                "已在 Windows 提示中取消".to_string()
+            } else {
+                text
+            };
+            Ok(official_install::ElevatedDeploy::NotStarted(detail))
+        }
+        Ok(exit_code) => read_elevated_task_result(&result_path, "管理员安装", exit_code)
+            .and_then(|value| {
+                serde_json::from_str::<official_install::DeployReport>(&value)
+                    .map_err(|cause| format!("管理员安装结果无效：{cause}"))
+            })
+            .map(|report| official_install::ElevatedDeploy::Finished {
+                code: report.code,
+                text: report.text,
+            }),
+    };
+    let _ = std::fs::remove_file(&request_path);
+    let _ = std::fs::remove_file(&result_path);
+    outcome
+}
+
+/// Entry points (shortcuts, uninstall entry) another installation already
+/// uses. The installer leaves them unchecked; setup keeps them as they are.
+#[tauri::command]
+async fn get_official_setup_conflicts(
+    root: Option<String>,
+) -> Result<Vec<installer::OfficialEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = official_root(root.as_deref())?.path;
+        Ok(installer::official_entry_conflicts(&root))
+    })
+    .await
+    .map_err(|cause| format!("检查快捷方式任务失败：{cause}"))?
 }
 
 #[tauri::command]
@@ -220,39 +725,46 @@ fn proxy_launch_status() -> Result<ProxyLaunchStatus, String> {
 }
 
 #[tauri::command]
-fn launch_codex(request: Option<LaunchRequest>) -> Result<ProxyLaunchResult, String> {
-    let (root, cfg) = proxy_context()?;
-    let request = request.unwrap_or(LaunchRequest {
-        version: None,
-        switch_running: false,
-    });
-    let outcome = proxy::launch_version(
-        &root,
-        cfg.use_current_junction,
-        request.version.as_deref(),
-        request.switch_running,
-        &[],
-    )
-    .map_err(|cause| format!("启动应用失败：{cause:#}"))?;
-    Ok(bridge::launch_result_from_outcome(outcome))
+async fn launch_codex(request: Option<LaunchRequest>) -> Result<ProxyLaunchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let request = request.unwrap_or_default();
+        // Never launch anything without a saved choice: the runtime decides
+        // between the registered package and the portable copies.
+        let (root, cfg) = proxy_context()?;
+        proxy::launch_selected(&root, cfg.runtime, cfg.use_current_junction, &request, &[])
+            .map(bridge::launch_result_from_outcome)
+            .map_err(|cause| format!("启动应用失败：{cause:#}"))
+    })
+    .await
+    .map_err(|cause| format!("启动任务失败：{cause}"))?
 }
 
 #[tauri::command]
-fn launch_installed_codex(request: LaunchInstalledRequest) -> Result<ProxyLaunchResult, String> {
-    let root = request.root.trim();
-    if root.is_empty() {
-        return Err("请选择安装位置".into());
-    }
-
-    let outcome = proxy::launch_version(
-        std::path::Path::new(root),
-        request.use_current_junction,
-        None,
-        false,
-        &[],
-    )
-    .map_err(|cause| format!("启动应用失败：{cause:#}"))?;
-    Ok(bridge::launch_result_from_outcome(outcome))
+async fn launch_installed_codex(
+    request: LaunchInstalledRequest,
+) -> Result<ProxyLaunchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = request.root.trim();
+        if root.is_empty() {
+            return Err("请选择安装位置".into());
+        }
+        let root = Path::new(root);
+        // The finished install wrote its choice; read it back instead of
+        // trusting the wizard state.
+        let cfg =
+            Config::load_runtime(root).map_err(|cause| format!("无法读取安装配置：{cause:#}"))?;
+        proxy::launch_selected(
+            root,
+            cfg.runtime,
+            cfg.use_current_junction,
+            &LaunchRequest::default(),
+            &[],
+        )
+        .map(bridge::launch_result_from_outcome)
+        .map_err(|cause| format!("启动应用失败：{cause:#}"))
+    })
+    .await
+    .map_err(|cause| format!("启动任务失败：{cause}"))?
 }
 
 #[tauri::command]
@@ -269,33 +781,13 @@ fn get_version_inventory_blocking() -> Result<VersionInventory, String> {
 
 #[tauri::command]
 fn open_project_repository() -> Result<(), String> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_NORMAL};
-
-    let url: Vec<u16> = format!("https://github.com/{}", updater::LAUNCHER_REPO)
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let result = unsafe {
-        ShellExecuteW(
-            HWND::default(),
-            w!("open"),
-            PCWSTR(url.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_NORMAL,
-        )
-    };
-    let code = result.0 as isize;
-    if code <= 32 {
-        return Err(format!(
-            "无法在浏览器中打开项目仓库（Windows 错误码 {code}）"
-        ));
-    }
-    Ok(())
+    shell_open(
+        &format!("https://github.com/{}", updater::LAUNCHER_REPO),
+        "无法在浏览器中打开项目仓库",
+    )
 }
 
+/// Portable workspace polling. Never queries the package registry.
 #[tauri::command]
 async fn get_running_versions() -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(|| {
@@ -305,6 +797,22 @@ async fn get_running_versions() -> Result<Vec<String>, String> {
             .collect();
         versions.sort_unstable();
         Ok(versions)
+    })
+    .await
+    .map_err(|cause| format!("读取运行状态任务失败：{cause}"))?
+}
+
+#[tauri::command]
+async fn get_runtime_status() -> Result<proxy::RuntimeStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let root = mode::install_root().map_err(|cause| format!("无法读取安装目录：{cause:#}"))?;
+        // Without a valid config the installer is showing and needs the
+        // official probe for its first step.
+        let runtime = match mode::detect() {
+            Ok(mode::Mode::Proxy(cfg)) => Some(cfg.runtime),
+            _ => None,
+        };
+        Ok(proxy::runtime_status(&root, runtime))
     })
     .await
     .map_err(|cause| format!("读取运行状态任务失败：{cause}"))?
@@ -355,6 +863,7 @@ fn apply_desktop_shortcut(
         installer::create_or_update_desktop_shortcut(
             root,
             cfg.install_mode,
+            cfg.runtime,
             cfg.use_current_junction,
         )
         .map_err(|cause| format!("创建 ChatGPT 桌面快捷方式失败：{cause:#}"))
@@ -472,6 +981,9 @@ async fn check_update_status(manual: Option<bool>) -> Result<UpdateStatus, Strin
 fn check_update_status_blocking(manual: bool) -> Result<UpdateStatus, String> {
     let _guard = lock_runtime_config()?;
     let (root, mut cfg) = proxy_context()?;
+    if cfg.runtime == AppRuntime::Official {
+        return check_official_update_status(&root, &mut cfg, manual);
+    }
     let product_name = versions::scan_installed(&root)
         .ok()
         .and_then(|installed| {
@@ -497,6 +1009,130 @@ fn check_update_status_blocking(manual: bool) -> Result<UpdateStatus, String> {
     Ok(bridge::update_status_from_decision(decision))
 }
 
+/// Official installs compare the live registration with the Store and are
+/// updated through the Store page; the frequency, skip and snooze settings
+/// are the same as for portable installs.
+fn check_official_update_status(
+    root: &Path,
+    cfg: &mut Config,
+    manual: bool,
+) -> Result<UpdateStatus, String> {
+    let package = match package_runtime::detect() {
+        Ok(Some(package)) => package,
+        Ok(None) => return Ok(bridge::official_missing_update_status()),
+        Err(cause) => {
+            return Ok(bridge::update_status_from_decision(
+                updater::UpdateDecision::Error(format!("无法确认官方安装的版本：{cause:#}")),
+            ))
+        }
+    };
+    let product_name = package.app_kind.display_name();
+    let mut changed = updater::record_official_version(cfg, &package.version);
+    let will_query = manual || updater::auto_check_will_query(cfg);
+    let decision = if will_query {
+        updater::check_now(cfg, codex_windows_cn::store::PRODUCT_ID_CODEX)
+    } else {
+        updater::cached_update_decision(cfg, product_name)
+            .unwrap_or_else(|| updater::check_auto(cfg, codex_windows_cn::store::PRODUCT_ID_CODEX))
+    };
+    let decision = updater::official_decision(cfg, decision, manual);
+    if will_query {
+        updater::record_auto_check(cfg, &decision);
+        changed = true;
+    }
+    if changed {
+        cfg.save_runtime(root)
+            .map_err(|cause| format!("保存更新检查状态失败：{cause:#}"))?;
+    }
+    Ok(bridge::official_update_status_from_decision(decision))
+}
+
+/// Open the Store page. When a target version is given and the registration
+/// already reached it (for example through a background Store update), the
+/// Store is not opened and nothing is reported as updated by the assistant.
+#[tauri::command]
+async fn open_official_store(
+    target_version: Option<String>,
+) -> Result<bridge::OfficialStoreResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let registered = match package_runtime::detect() {
+            Ok(package) => package.map(|package| package.version),
+            // Opening the Store page is still the right recovery action.
+            Err(cause) => {
+                eprintln!("打开商店前无法读取官方安装：{cause:#}");
+                None
+            }
+        };
+        if let (Some(target), Some(current)) = (target_version.as_deref(), registered.as_deref()) {
+            if updater::reconcile_official_update(current, target, Some(current))
+                == (updater::OfficialUpdateOutcome::AlreadyCurrent {
+                    version: current.to_string(),
+                })
+            {
+                return Ok(bridge::OfficialStoreResult::already_current(current));
+            }
+        }
+        shell_open(updater::OFFICIAL_STORE_URI, "无法打开 Microsoft Store")?;
+        Ok(bridge::OfficialStoreResult::opened(registered))
+    })
+    .await
+    .map_err(|cause| format!("打开 Microsoft Store 任务失败：{cause}"))?
+}
+
+/// Re-read the registration after the user returns from the Store.
+#[tauri::command]
+async fn confirm_official_update(
+    baseline_version: String,
+    target_version: String,
+) -> Result<bridge::OfficialUpdateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let registered = package_runtime::detect()
+            .map_err(|cause| format!("无法确认官方安装的版本：{cause:#}"))?
+            .map(|package| package.version);
+        let outcome = updater::reconcile_official_update(
+            &baseline_version,
+            &target_version,
+            registered.as_deref(),
+        );
+        if let Some(version) = registered.as_deref() {
+            let _guard = lock_runtime_config()?;
+            let (root, mut cfg) = proxy_context()?;
+            if cfg.runtime == AppRuntime::Official
+                && updater::record_official_version(&mut cfg, version)
+            {
+                cfg.save_runtime(&root)
+                    .map_err(|cause| format!("保存官方版本信息失败：{cause:#}"))?;
+            }
+        }
+        Ok(bridge::official_update_result(outcome))
+    })
+    .await
+    .map_err(|cause| format!("重新检测任务失败：{cause}"))?
+}
+
+fn shell_open(target: &str, failure: &str) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_NORMAL};
+
+    let wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_NORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code <= 32 {
+        return Err(format!("{failure}（Windows 错误码 {code}）"));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn apply_update_action(
     action: UpdateAction,
@@ -516,6 +1152,9 @@ fn apply_update_action(
 #[tauri::command]
 fn start_update(app: tauri::AppHandle) -> Result<UpdateStart, String> {
     let (root, cfg) = proxy_context()?;
+    if cfg.runtime == AppRuntime::Official {
+        return Err("官方安装通过“下载更新”交给 Windows 安装，助手不会改为下载便携版".into());
+    }
 
     if let Ok(mut current) = update_event_state().lock() {
         *current = None;
@@ -692,7 +1331,17 @@ fn launcher_update_progress() -> Option<bridge::LauncherUpdateEvent> {
 fn uninstall_confirmation() -> Result<UninstallConfirmation, String> {
     let ctx =
         uninstall::load_context().map_err(|cause| format!("无法读取卸载上下文：{cause:#}"))?;
-    Ok(bridge::uninstall_confirmation(&ctx.root))
+    let entry = if ctx.cfg.register_uninstall {
+        registry::owner(ctx.cfg.install_mode, ctx.cfg.runtime, &ctx.root)
+            .unwrap_or(registry::EntryOwner::Missing)
+    } else {
+        registry::EntryOwner::Missing
+    };
+    Ok(bridge::uninstall_confirmation(
+        &ctx.root,
+        ctx.cfg.runtime,
+        &entry,
+    ))
 }
 
 #[tauri::command]
@@ -727,8 +1376,14 @@ fn start_uninstall(app: tauri::AppHandle) -> Result<UninstallStart, String> {
                 "系统卸载",
             );
             let _ = std::fs::remove_file(&result_path);
-            let message = match result {
-                Ok(log_path) => uninstall::UninstallMsg::Done { log_path },
+            // The elevated helper returns its summary as JSON so a launcher
+            // left behind is not reported as a completed uninstall.
+            let message = match result.and_then(|raw| {
+                serde_json::from_str::<uninstall::UninstallSummary>(&raw).map_err(|cause| {
+                    format!("系统卸载已结束，但无法读取结果：{cause}。请查看 %TEMP% 中的 codex-uninstall 日志")
+                })
+            }) {
+                Ok(summary) => uninstall::UninstallMsg::Done(summary),
                 Err(message) => uninstall::UninstallMsg::Error(message),
             };
             publish_uninstall_event(&app, bridge::uninstall_event_from_msg(message));
@@ -1032,9 +1687,12 @@ fn run_system_uninstall_helper(result_path: &Path) -> i32 {
 
         let final_result = Mutex::new(None);
         uninstall::run_worker(ctx, |message| match message {
-            uninstall::UninstallMsg::Done { log_path } => {
+            uninstall::UninstallMsg::Done(summary) => {
                 if let Ok(mut current) = final_result.lock() {
-                    *current = Some(Ok(log_path));
+                    *current = Some(
+                        serde_json::to_string(&summary)
+                            .map_err(|cause| format!("无法返回系统卸载结果：{cause}")),
+                    );
                 }
             }
             uninstall::UninstallMsg::Error(message) => {
@@ -1048,6 +1706,59 @@ fn run_system_uninstall_helper(result_path: &Path) -> i32 {
             .into_inner()
             .map_err(|_| "读取系统卸载结果失败".to_string())?
             .unwrap_or_else(|| Err("系统卸载进程未返回最终结果".into()))
+    })();
+    finish_elevated_task(result_path, result)
+}
+
+/// Elevated helper for the administrator install path. It trusts nothing in
+/// the request: it refuses another account, copies the file into a folder
+/// only administrators can change, verifies that copy against the live
+/// registration and the hash the user saw, and only then asks Windows'
+/// package manager, without force options.
+fn run_official_deploy_helper(request_path: &Path, result_path: &Path) -> i32 {
+    let result = (|| -> Result<String, String> {
+        if !elevate::is_elevated() {
+            return Err("管理员安装需要管理员权限".into());
+        }
+        let raw =
+            std::fs::read(request_path).map_err(|cause| format!("读取安装请求失败：{cause}"))?;
+        let request: official_install::DeployRequest =
+            serde_json::from_slice(&raw).map_err(|cause| format!("解析安装请求失败：{cause}"))?;
+        official_package::ensure_same_account(&request.user_sid)
+            .map_err(|cause| format!("{cause:#}"))?;
+        // The assistant folder may be anywhere the user chose; only a package
+        // the assistant placed there is read with administrator rights.
+        official_package::check_deploy_source(&request.path)?;
+        let registered = package_runtime::detect()
+            .map_err(|cause| format!("无法读取 Windows 中的官方安装：{cause:#}"))?
+            .map(|package| package.version);
+        let expect = official_package::Expectation {
+            registered: registered.as_deref(),
+            architectures: official_package::platform_architectures(),
+        };
+        let dir = official_package::admin_staging_dir().map_err(|cause| format!("{cause:#}"))?;
+        let outcome = official_install::verified_copy(
+            &request.path,
+            &dir,
+            &request.sha256,
+            &expect,
+            &official_package::WindowsTrust,
+        )
+        .and_then(|copy| {
+            let report = match official_package::deploy(&copy) {
+                Ok(()) => official_install::DeployReport {
+                    code: 0,
+                    text: String::new(),
+                },
+                Err(error) => official_install::DeployReport {
+                    code: error.code,
+                    text: error.text,
+                },
+            };
+            serde_json::to_string(&report).map_err(|cause| format!("无法返回安装结果：{cause}"))
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        outcome
     })();
     finish_elevated_task(result_path, result)
 }
@@ -1068,7 +1779,14 @@ enum CliHelperAction {
     UninstallSystem {
         result_path: String,
     },
+    DeployOfficialPackage {
+        request_path: String,
+        result_path: String,
+    },
     LaunchLatest,
+    /// Run by the temporary uninstall copy only; carries inherited handle
+    /// values, never a path.
+    FinishUninstall(cleanup::Handoff),
 }
 
 fn parse_cli_helper(mut args: impl Iterator<Item = String>) -> Result<Option<CliHelperAction>, ()> {
@@ -1101,7 +1819,21 @@ fn parse_cli_helper(mut args: impl Iterator<Item = String>) -> Result<Option<Cli
         "--uninstall-system" => CliHelperAction::UninstallSystem {
             result_path: args.next().ok_or(())?,
         },
+        "--deploy-official-package" => CliHelperAction::DeployOfficialPackage {
+            request_path: args.next().ok_or(())?,
+            result_path: args.next().ok_or(())?,
+        },
         "--launch-latest" => CliHelperAction::LaunchLatest,
+        cleanup::FINISH_UNINSTALL_FLAG => {
+            let (process, launcher, folder) = (
+                args.next().ok_or(())?,
+                args.next().ok_or(())?,
+                args.next().ok_or(())?,
+            );
+            CliHelperAction::FinishUninstall(
+                cleanup::Handoff::parse(&process, &launcher, &folder).ok_or(())?,
+            )
+        }
         _ => return Ok(None),
     };
     if args.next().is_some() {
@@ -1119,6 +1851,7 @@ fn run_cli_helper() -> Option<i32> {
 
     match action {
         CliHelperAction::Uninstall => Some(if uninstall::run().is_ok() { 0 } else { 1 }),
+        CliHelperAction::FinishUninstall(handoff) => Some(cleanup::finish_uninstall(handoff)),
         CliHelperAction::DeleteInstalledVersion(version) => {
             let result = proxy_context().and_then(|(root, mut cfg)| {
                 delete_installed_version_inner(&root, &mut cfg, &version).map(|_| ())
@@ -1148,10 +1881,23 @@ fn run_cli_helper() -> Option<i32> {
         CliHelperAction::UninstallSystem { result_path } => {
             Some(run_system_uninstall_helper(Path::new(&result_path)))
         }
+        CliHelperAction::DeployOfficialPackage {
+            request_path,
+            result_path,
+        } => Some(run_official_deploy_helper(
+            Path::new(&request_path),
+            Path::new(&result_path),
+        )),
         CliHelperAction::LaunchLatest => {
             let result = proxy_context().and_then(|(root, cfg)| {
-                proxy::launch_version(&root, cfg.use_current_junction, None, false, &[])
-                    .map_err(|cause| format!("启动应用失败：{cause:#}"))
+                proxy::launch_selected(
+                    &root,
+                    cfg.runtime,
+                    cfg.use_current_junction,
+                    &LaunchRequest::default(),
+                    &[],
+                )
+                .map_err(|cause| format!("启动应用失败：{cause:#}"))
             });
             match result {
                 Ok(
@@ -1205,6 +1951,19 @@ fn main() {
             app_status,
             installer_defaults,
             start_install,
+            start_official_setup,
+            check_official_root_path,
+            pick_official_root,
+            get_official_setup_conflicts,
+            pick_local_msix,
+            open_official_store,
+            confirm_official_update,
+            start_official_package,
+            official_package_status,
+            forget_installed_official_packages,
+            cancel_official_package,
+            install_official_package,
+            open_official_package_folder,
             cancel_install,
             install_status,
             proxy_launch_status,
@@ -1212,6 +1971,7 @@ fn main() {
             launch_installed_codex,
             get_version_inventory,
             get_running_versions,
+            get_runtime_status,
             open_project_repository,
             save_version_settings,
             set_desktop_shortcut,
@@ -1281,6 +2041,31 @@ mod cli_tests {
         }
     }
 
+    #[test]
+    fn official_commands_need_the_wizard_folder_and_never_fall_back_to_the_default() {
+        // The test executable has no installation, so this is the installer.
+        assert!(super::proxy_context().is_err());
+        for missing in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                super::official_root(missing).err().as_deref(),
+                Some("请先选择助手安装位置")
+            );
+        }
+        assert!(super::official_root(Some(r"relative\CodexWindowsCN")).is_err());
+        // The real rules apply: the temporary folder is refused, and nothing
+        // is created by checking it.
+        let temp =
+            std::env::temp_dir().join(format!("codex-windows-cn-cli-root-{}", std::process::id()));
+        let error = super::official_root(Some(&temp.to_string_lossy()))
+            .err()
+            .expect("temporary folder refused");
+        assert!(
+            error.contains("临时文件夹") || error.contains("管理员"),
+            "{error}"
+        );
+        assert!(!temp.exists());
+    }
+
     fn parse(args: &[&str]) -> Result<Option<CliHelperAction>, ()> {
         parse_cli_helper(args.iter().map(|arg| (*arg).to_string()))
     }
@@ -1334,6 +2119,17 @@ mod cli_tests {
             parse(&["--uninstall"]),
             Ok(Some(CliHelperAction::Uninstall))
         );
+        assert_eq!(
+            parse(&["--deploy-official-package", "request.json", "result.json"]),
+            Ok(Some(CliHelperAction::DeployOfficialPackage {
+                request_path: "request.json".into(),
+                result_path: "result.json".into(),
+            }))
+        );
+        assert_eq!(
+            parse(&["--deploy-official-package", "request.json"]),
+            Err(())
+        );
     }
 
     #[test]
@@ -1346,5 +2142,36 @@ mod cli_tests {
         assert_eq!(parse(&["--uninstall-system"]), Err(()));
         assert_eq!(parse(&["--uninstall", "extra"]), Err(()));
         assert_eq!(parse(&["--update-system", "result.json", "extra"]), Err(()));
+    }
+
+    #[test]
+    fn finish_uninstall_takes_only_inherited_handle_values() {
+        assert_eq!(
+            parse(&["--finish-uninstall", "100", "104", "108"]),
+            Ok(Some(CliHelperAction::FinishUninstall(
+                codex_windows_cn::cleanup::Handoff {
+                    process: 100,
+                    launcher: 104,
+                    folder: 108,
+                }
+            )))
+        );
+        // No paths, no missing or extra values, no repeated handles.
+        for args in [
+            &["--finish-uninstall"][..],
+            &["--finish-uninstall", "100", "104"],
+            &["--finish-uninstall", "100", "104", "108", "112"],
+            &["--finish-uninstall", "100", "104", r"C:\Users\A\Codex"],
+            &[
+                "--finish-uninstall",
+                r"C:\Codex\codex-launcher.exe",
+                "104",
+                "108",
+            ],
+            &["--finish-uninstall", "100", "100", "108"],
+            &["--finish-uninstall", "0", "104", "108"],
+        ] {
+            assert_eq!(parse(args), Err(()), "{args:?}");
+        }
     }
 }

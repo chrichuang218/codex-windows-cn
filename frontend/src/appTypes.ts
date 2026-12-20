@@ -14,7 +14,7 @@ export type AppProps = {
   bridge?: import("./bridge").AppBridge;
 };
 
-export type InstallerStep = "welcome" | "mode" | "path" | "options" | "progress" | "done" | "error";
+export type InstallerStep = "welcome" | "official" | "mode" | "path" | "options" | "progress" | "done" | "error";
 export type WorkspacePanel = "home" | "versions" | "settings" | "uninstall" | "launcherUpdate";
 
 export type InstallForm = {
@@ -28,6 +28,8 @@ export type InstallForm = {
   keepAllVersions: boolean;
   fetcher: Fetcher;
   useCurrentJunction: boolean;
+  /** Path for the "本地 MSIX" download option; ignored for other fetchers. */
+  localMsix: string;
 };
 
 export type LoadedAppData = {

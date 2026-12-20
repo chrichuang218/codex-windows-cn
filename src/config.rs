@@ -23,6 +23,19 @@ pub enum InstallMode {
     System,
 }
 
+/// Which copy of the desktop app this assistant manages. Chosen once in the
+/// installer and persisted; configs written before this field existed are
+/// portable installs and must never be switched implicitly.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppRuntime {
+    /// Extracted copies under `<root>/versions`, downloaded by the assistant.
+    #[default]
+    Portable,
+    /// The Windows-registered package, updated through Microsoft Store.
+    Official,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdatePolicy {
@@ -38,8 +51,14 @@ pub enum UpdatePolicy {
 /// instead of installer mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// Scope of the assistant itself (portable folder / current user / all
+    /// users). For `AppRuntime::Official` this is always `User`.
     pub install_mode: InstallMode,
+    #[serde(default)]
+    pub runtime: AppRuntime,
     /// Version string (e.g. "40.0.0") — matches the `version` file shipped in the MSIX.
+    /// For official installs this is only the last registered version the
+    /// assistant observed; the live package registration is authoritative.
     pub current_version: String,
     #[serde(default)]
     pub update_policy: UpdatePolicy,
@@ -254,4 +273,34 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
             .to_ascii_lowercase()
     };
     norm(a) == norm(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configs_without_runtime_stay_portable() {
+        let legacy = r#"{"install_mode":"user","current_version":"26.1.0.0"}"#;
+        let cfg: Config = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.runtime, AppRuntime::Portable);
+        assert_eq!(cfg.install_mode, InstallMode::User);
+        assert!(cfg.use_current_junction);
+    }
+
+    #[test]
+    fn official_runtime_round_trips() {
+        let raw =
+            r#"{"install_mode":"user","runtime":"official","current_version":"26.1215.4371.0"}"#;
+        let cfg: Config = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.runtime, AppRuntime::Official);
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(saved["runtime"], "official");
+    }
+
+    #[test]
+    fn unknown_runtime_is_rejected_instead_of_guessed() {
+        let raw = r#"{"install_mode":"user","runtime":"auto","current_version":"1"}"#;
+        assert!(serde_json::from_str::<Config>(raw).is_err());
+    }
 }

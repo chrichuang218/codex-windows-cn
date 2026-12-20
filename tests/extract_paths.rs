@@ -109,3 +109,23 @@ fn decoded_name_collision_does_not_overwrite_a_file() {
         b"first"
     );
 }
+
+#[test]
+fn refuses_version_values_that_are_not_plain_numbers() {
+    let root = TestRoot::new();
+    let archive = root.archive(&[("app/Codex.exe", b"exe")]);
+    for version in [
+        "",
+        "..",
+        ".",
+        r"1.0\..\..",
+        "1.0/../..",
+        "a.b",
+        "+1.0",
+        "1..0",
+    ] {
+        let error = root.extract(&archive, version).unwrap_err();
+        assert!(format!("{error:#}").contains("版本号"), "{version:?}");
+        assert!(!root.0.join("versions").exists(), "{version:?}");
+    }
+}

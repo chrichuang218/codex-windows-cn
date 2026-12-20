@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileUp,
   FolderOpen,
   HardDrive,
   Info,
@@ -40,6 +41,7 @@ import {
 } from "../../appModel";
 import type { LauncherUpdateAction, UpdateAction } from "../../bridge";
 import type { ReadyAppController } from "../../useAppController";
+import { OfficialPackageCard } from "../official/OfficialPackageCard";
 import { AssistantMark } from "../../components/AssistantMark";
 import { ProgressScreen } from "../../components/Progress";
 import { StatusMessage, type Feedback } from "../../components/StatusMessage";
@@ -68,9 +70,18 @@ const compactUpdatePolicyLabels: Record<UpdatePolicy, string> = {
 };
 
 type PendingSwitch = {
-  targetVersion: string | null;
+  /** Version passed back on confirm/retry; always null for the official app. */
+  requestVersion: string | null;
+  /** What will be started, with its source, e.g. "便携版 26.1.0". */
+  targetLabel: string;
   runningVersions: string[];
+  /** Close was requested; waiting for the app to exit (it may sit in the tray). */
+  waitingSince?: number;
 };
+
+// Apps that minimise to the tray need the user to quit them from there.
+const SWITCH_WAIT_MS = 90_000;
+const SWITCH_RETRY_MS = 1_500;
 
 type BusyAction = "launch" | "delete" | "settings" | "shortcut" | null;
 
@@ -93,6 +104,8 @@ export function InstalledWorkspace({ controller }: { controller: ReadyAppControl
   const [pendingDelete, setPendingDelete] = useState<InstalledVersionStatus | null>(null);
   const inventoryGeneration = useRef(0);
   const runningRequest = useRef<Promise<string[]> | null>(null);
+  const switchGeneration = useRef(0);
+  const official = controller.savedRuntime === "official";
 
   const commitInventory = useCallback((next: VersionInventory) => {
     inventoryGeneration.current += 1;
@@ -148,18 +161,21 @@ export function InstalledWorkspace({ controller }: { controller: ReadyAppControl
 
   useEffect(() => {
     const refreshVisibleStatus = () => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState !== "visible") return;
+      if (official) {
+        void controller.refreshRuntime();
+      } else {
         void refreshRunningVersions();
       }
     };
-    const timer = window.setInterval(refreshVisibleStatus, 1000);
+    const timer = window.setInterval(refreshVisibleStatus, official ? 3000 : 1000);
     window.addEventListener("focus", refreshVisibleStatus);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("focus", refreshVisibleStatus);
       runningRequest.current = null;
     };
-  }, [refreshRunningVersions]);
+  }, [controller.refreshRuntime, official, refreshRunningVersions]);
 
   useEffect(() => {
     setActionFeedback(null);
@@ -184,30 +200,74 @@ export function InstalledWorkspace({ controller }: { controller: ReadyAppControl
     runningVersion && defaultVersion && runningVersion !== defaultVersion
   );
 
-  const launchVersion = async (targetVersion: string | null, switchRunning = false) => {
+  const launchVersion = async (
+    targetVersion: string | null,
+    switchRunning = false,
+    confirmedRunning?: string[],
+    waitingSince?: number
+  ) => {
+    const generation = switchGeneration.current;
     setBusyAction("launch");
     setActionFeedback(null);
     try {
       const result = await bridge.launchCodex({
         version: targetVersion,
-        switchRunning
+        switchRunning,
+        ...(confirmedRunning ? { confirmedRunning } : {})
       });
+      if (generation !== switchGeneration.current) return;
       if (result.switchRequired) {
+        // After a confirmed close request, keep waiting only for the same
+        // apps. Anything new needs a fresh confirmation.
+        const sameApps =
+          confirmedRunning !== undefined &&
+          confirmedRunning.length === result.runningVersions.length &&
+          confirmedRunning.every((name, index) => name === result.runningVersions[index]);
         setPendingSwitch({
-          targetVersion: result.version,
-          runningVersions: result.runningVersions
+          // The official app has no selectable versions; the backend rejects
+          // a version for it, so retries go out without one.
+          requestVersion: official ? null : result.version,
+          targetLabel: switchTargetLabel(official, result.version),
+          runningVersions: result.runningVersions,
+          waitingSince: sameApps ? waitingSince ?? Date.now() : undefined
         });
         return;
       }
       setPendingSwitch(null);
-      setActionFeedback({ message: result.message, tone: "success" });
+      setActionFeedback({ message: result.message, tone: result.launched ? "success" : "error" });
       await refreshRunningVersions(true);
     } catch (cause) {
+      if (generation !== switchGeneration.current) return;
+      setPendingSwitch(null);
       setActionFeedback({ message: errorMessage(cause, "启动失败"), tone: "error" });
     } finally {
       setBusyAction(null);
+      if (official) void controller.refreshRuntime(true);
     }
   };
+
+  const cancelSwitch = () => {
+    switchGeneration.current += 1;
+    setPendingSwitch(null);
+  };
+
+  // The backend asks the running app to close but never force-kills it.
+  // Retry without close permission until it exits, then start the target.
+  useEffect(() => {
+    if (!pendingSwitch?.waitingSince || busyAction) return;
+    const { requestVersion, runningVersions: waitingFor, waitingSince } = pendingSwitch;
+    if (Date.now() - waitingSince > SWITCH_WAIT_MS) {
+      cancelSwitch();
+      setActionFeedback({ message: "已停止等待。退出当前应用后，可再次启动。", tone: "info" });
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void launchVersion(requestVersion, false, waitingFor, waitingSince);
+    }, SWITCH_RETRY_MS);
+    return () => window.clearTimeout(timer);
+    // launchVersion is recreated every render; the pending state drives retries.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingSwitch, busyAction]);
 
   const deleteVersion = async () => {
     if (!pendingDelete) {
@@ -291,12 +351,14 @@ export function InstalledWorkspace({ controller }: { controller: ReadyAppControl
             label="概览"
             onClick={() => setWorkspacePanel("home")}
           />
-          <NavButton
-            active={workspacePanel === "versions"}
-            icon={<Layers3 size={18} />}
-            label="版本"
-            onClick={() => setWorkspacePanel("versions")}
-          />
+          {official ? null : (
+            <NavButton
+              active={workspacePanel === "versions"}
+              icon={<Layers3 size={18} />}
+              label="版本"
+              onClick={() => setWorkspacePanel("versions")}
+            />
+          )}
           <NavButton
             active={workspacePanel === "settings"}
             alert={launcherUpdateAvailable}
@@ -329,7 +391,15 @@ export function InstalledWorkspace({ controller }: { controller: ReadyAppControl
         </header>
 
         <div className="console-content">
-          {workspacePanel === "home" ? (
+          {workspacePanel === "home" && official ? (
+            <OfficialOverviewPanel
+              busy={busyAction === "launch"}
+              controller={controller}
+              feedback={actionFeedback}
+              onLaunch={() => void launchVersion(null)}
+            />
+          ) : null}
+          {workspacePanel === "home" && !official ? (
             <OverviewPanel
               feedback={actionFeedback}
               busy={busyAction === "launch"}
@@ -344,7 +414,7 @@ export function InstalledWorkspace({ controller }: { controller: ReadyAppControl
               runningVersion={runningVersion}
             />
           ) : null}
-          {workspacePanel === "versions" ? (
+          {workspacePanel === "versions" && !official ? (
             <VersionsPanel
               feedback={actionFeedback}
               busy={busyAction}
@@ -362,6 +432,7 @@ export function InstalledWorkspace({ controller }: { controller: ReadyAppControl
               busy={busyAction !== null}
               controller={controller}
               inventory={inventory}
+              official={official}
               onSave={saveVersionSettings}
               onSetAssistantDesktopShortcut={setAssistantDesktopShortcut}
               onSetDesktopShortcut={setDesktopShortcut}
@@ -375,17 +446,26 @@ export function InstalledWorkspace({ controller }: { controller: ReadyAppControl
         </div>
       </section>
 
-      {pendingSwitch ? (
+      {pendingSwitch?.waitingSince ? (
+        <ConfirmDialog
+          description={`如果应用收起到了系统托盘，请右键点击托盘图标并选择“退出”。${Math.round(
+            SWITCH_WAIT_MS / 1000
+          )} 秒内退出后，助手会自动启动${pendingSwitch.targetLabel}。`}
+          icon={<LoaderCircle className="spin" size={20} />}
+          onCancel={cancelSwitch}
+          title="等待当前应用退出"
+        />
+      ) : pendingSwitch ? (
         <ConfirmDialog
           busy={busyAction === "launch"}
           confirmLabel={busyAction === "launch" ? "正在切换" : "关闭并切换"}
           description={`当前正在运行 ${pendingSwitch.runningVersions.join(
             "、"
-          )}。切换会关闭当前应用并启动 ${pendingSwitch.targetVersion ?? "最新版"}。`}
+          )}。请先保存工作，助手会请求关闭当前应用，再启动${pendingSwitch.targetLabel}。`}
           icon={<RefreshCw size={20} />}
-          onCancel={() => setPendingSwitch(null)}
+          onCancel={cancelSwitch}
           onConfirm={() =>
-            void launchVersion(pendingSwitch.targetVersion, true)
+            void launchVersion(pendingSwitch.requestVersion, true, pendingSwitch.runningVersions, Date.now())
           }
           title="切换运行版本"
         />
@@ -549,6 +629,156 @@ function OverviewPanel({
         >
           {updateEvent.message ?? updateEvent.detail}
         </StatusMessage>
+      ) : null}
+    </section>
+  );
+}
+
+// Official installs: one launch button and one update row. The package is
+// managed by Windows; updates are downloaded from Microsoft, verified and
+// handed to Windows by the assistant.
+function OfficialOverviewPanel({
+  busy,
+  controller,
+  feedback,
+  onLaunch
+}: {
+  busy: boolean;
+  controller: ReadyAppController;
+  feedback: Feedback | null;
+  onLaunch: () => void;
+}) {
+  const {
+    applyUpdateAction,
+    confirmOfficialInstall,
+    installVisit,
+    officialBusy,
+    officialFeedback,
+    officialPackage,
+    runtime,
+    updateStatus
+  } = controller;
+  const { official, officialError } = runtime;
+  const checking = controller.manualUpdateChecking;
+  const returning = Boolean(official?.running);
+  const LaunchIcon = returning ? AppWindow : Play;
+  const productName = official?.productName ?? updateStatus.productName ?? "ChatGPT";
+  const target = updateStatus.kind === "available" ? updateStatus.latestVersion : null;
+  const deferActions = updateDeferActionOrder.filter((action) =>
+    updateStatus.actions.includes(action)
+  );
+  const packageKind = officialPackage.event?.kind;
+  const packageActive = packageKind === "working" || packageKind === "ready";
+  const packageOutcome = packageKind === "failed" || packageKind === "cancelled" || packageKind === "notNeeded";
+  const updateOffered = !checking && target !== null && updateStatus.actions.includes("updateNow");
+  // A package from IT needs no update check: offline, a failed or deferred
+  // check, or one that found nothing newer still lets the user pick it. The
+  // full card appears once something is under way or has a result to show.
+  const showPackage =
+    official !== null &&
+    (packageActive ||
+      packageOutcome ||
+      officialPackage.error !== null ||
+      (installVisit !== null && installVisit.via !== "store") ||
+      updateOffered);
+  const showLocalEntry = official !== null && !showPackage;
+  // The package card has its own recheck once Windows got the file.
+  const bandRecheck =
+    installVisit !== null && official !== null && (installVisit.via === "store" || packageKind !== "ready");
+
+  return (
+    <section className="console-view overview-view">
+      <div className="launch-hero">
+        <div className="launch-copy">
+          <span className="product-chip">{productName}</span>
+          <h2>{official ? official.version : officialError ? "无法确认官方安装" : "未找到官方安装"}</h2>
+          <p>
+            {official
+              ? "官方安装，由 Windows 管理"
+              : officialError ?? "Windows 中没有找到 ChatGPT，可由助手下载官方安装包重新安装。"}
+          </p>
+        </div>
+        {official ? (
+          <button className="launch-button" disabled={busy} onClick={onLaunch} type="button">
+            {busy ? <LoaderCircle className="spin" size={20} /> : (
+              <LaunchIcon size={20} fill={returning ? "none" : "currentColor"} aria-hidden="true" />
+            )}
+            {busy ? (returning ? "正在打开窗口" : "启动中") : `${returning ? "回到" : "启动"} ${productName}`}
+          </button>
+        ) : null}
+      </div>
+
+      {feedback ? <StatusMessage tone={feedback.tone}>{feedback.message}</StatusMessage> : null}
+      {!official ? (
+        <>
+          <OfficialPackageCard controller={controller} target={null} />
+          <div className="official-actions">
+            <button
+              className="button secondary"
+              disabled={officialBusy}
+              onClick={() => void confirmOfficialInstall()}
+              type="button"
+            >
+              <RefreshCw size={15} />
+              重新检测
+            </button>
+          </div>
+        </>
+      ) : null}
+
+      <div className="update-band">
+        <div>
+          <span className="section-label">{productName} 更新</span>
+          <strong aria-live="polite">{checking ? "正在检查更新…" : updateStatus.title}</strong>
+          {checking ? <CheckProgress /> : <span className="update-detail">{updateStatus.message}</span>}
+        </div>
+        <div className="update-actions">
+          {bandRecheck ? (
+            <button
+              className="button primary"
+              disabled={officialBusy}
+              onClick={() => void confirmOfficialInstall()}
+              type="button"
+            >
+              {officialBusy ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
+              重新检测
+            </button>
+          ) : !checking && updateStatus.kind === "upToDate" ? (
+            <span className="verified-state"><CheckCircle2 size={16} /> 已同步</span>
+          ) : null}
+          <button
+            className="button secondary"
+            disabled={checking}
+            onClick={() => void controller.checkUpdateNow()}
+            type="button"
+          >
+            <RefreshCw size={15} />{checking ? "正在检查…" : "检查更新"}
+          </button>
+        </div>
+      </div>
+
+      {showPackage ? (
+        <OfficialPackageCard controller={controller} offerDownload={updateOffered} target={target} />
+      ) : null}
+      {showLocalEntry ? (
+        <div className="package-local-entry">
+          <span>无法联网检查更新，或 IT 已提供安装包时，可直接选择本地安装包。</span>
+          <button
+            className="button subtle"
+            disabled={officialBusy || officialPackage.picking}
+            onClick={() => void officialPackage.pickLocal()}
+            type="button"
+          >
+            {officialPackage.picking ? <LoaderCircle className="spin" size={15} /> : <FileUp size={15} />}
+            使用本地安装包
+          </button>
+        </div>
+      ) : null}
+      {!checking && !installVisit && !packageActive && deferActions.length > 0 ? (
+        <DeferActions actions={deferActions} labels={updateActionLabels} onSelect={applyUpdateAction} />
+      ) : null}
+      {officialFeedback ? (
+        <StatusMessage tone={officialFeedback.tone}>{officialFeedback.message}</StatusMessage>
       ) : null}
     </section>
   );
@@ -719,6 +949,7 @@ function SettingsPanel({
   busy,
   controller,
   inventory,
+  official,
   onSave,
   onSetAssistantDesktopShortcut,
   onSetDesktopShortcut,
@@ -728,6 +959,7 @@ function SettingsPanel({
   busy: boolean;
   controller: ReadyAppController;
   inventory: VersionInventory | null;
+  official: boolean;
   onSave: (count: number, keepAll: boolean, updatePolicy: UpdatePolicy) => Promise<boolean>;
   onSetAssistantDesktopShortcut: (enabled: boolean) => Promise<Feedback>;
   onSetDesktopShortcut: (enabled: boolean) => Promise<Feedback>;
@@ -751,6 +983,14 @@ function SettingsPanel({
     useState<Feedback | null>(null);
   const [projectLinkError, setProjectLinkError] = useState<string | null>(null);
   const editRevision = useRef(0);
+  // Only official installs report entries owned by another installation;
+  // portable settings stay as they were.
+  const officialDesktopTaken =
+    official && !inventory?.desktopShortcutExists && !!inventory?.takenEntries.includes("desktop");
+  const officialAssistantTaken =
+    official &&
+    !inventory?.assistantDesktopShortcutExists &&
+    !!inventory?.takenEntries.includes("assistantDesktop");
   const savedKeepAll = inventory?.keepAllVersions;
   const savedCount = inventory?.keepVersions;
   const savedUpdatePolicy = inventory?.updatePolicy;
@@ -816,12 +1056,13 @@ function SettingsPanel({
     <section className="console-view settings-view">
       <div className="view-heading">
         <div>
-          <span className="section-label">版本策略</span>
-          <h2>保留与维护</h2>
+          <span className="section-label">{official ? "更新策略" : "版本策略"}</span>
+          <h2>{official ? "检查与维护" : "保留与维护"}</h2>
         </div>
       </div>
 
-      <section className="strategy-settings" aria-label="版本策略设置">
+      <section className="strategy-settings" aria-label={official ? "更新策略设置" : "版本策略设置"}>
+        {official ? null : (
         <div className="strategy-row">
           <div className="settings-copy">
             <strong>自动保留</strong>
@@ -869,6 +1110,7 @@ function SettingsPanel({
             </label>
           </div>
         </div>
+        )}
 
         <div className="strategy-row">
           <div className="settings-copy">
@@ -917,30 +1159,40 @@ function SettingsPanel({
       <ShortcutSetting
         busy={busy}
         description={
-          inventory?.desktopShortcutExists
-            ? "直接启动本机最新 ChatGPT"
-            : "旧安装也可补建，创建后直接启动最新 ChatGPT"
+          officialDesktopTaken
+            ? "桌面上的 ChatGPT 快捷方式属于另一套中文助手，这里不会改动它"
+            : official
+            ? "启动 Windows 中的官方 ChatGPT"
+            : inventory?.desktopShortcutExists
+              ? "直接启动本机最新 ChatGPT"
+              : "旧安装也可补建，创建后直接启动最新 ChatGPT"
         }
         exists={inventory?.desktopShortcutExists ?? false}
         feedback={shortcutFeedback}
         intent={shortcutIntent}
         loaded={!!inventory}
         onSet={updateDesktopShortcut}
+        taken={officialDesktopTaken}
         title="ChatGPT 桌面入口"
       />
 
       <ShortcutSetting
         busy={busy}
         description={
-          inventory?.assistantDesktopShortcutExists
-            ? "打开安装、更新、版本和快捷方式设置"
-            : "需要时可补建独立的中文助手桌面入口"
+          officialAssistantTaken
+            ? "桌面上的中文助手快捷方式属于另一套中文助手，这里不会改动它"
+            : official
+            ? "打开更新和快捷方式设置"
+            : inventory?.assistantDesktopShortcutExists
+              ? "打开安装、更新、版本和快捷方式设置"
+              : "需要时可补建独立的中文助手桌面入口"
         }
         exists={inventory?.assistantDesktopShortcutExists ?? false}
         feedback={assistantShortcutFeedback}
         intent={assistantShortcutIntent}
         loaded={!!inventory}
         onSet={updateAssistantDesktopShortcut}
+        taken={officialAssistantTaken}
         title="中文助手桌面入口"
       />
 
@@ -982,6 +1234,7 @@ function ShortcutSetting({
   intent,
   loaded,
   onSet,
+  taken = false,
   title
 }: {
   busy: boolean;
@@ -991,6 +1244,8 @@ function ShortcutSetting({
   intent: boolean | null;
   loaded: boolean;
   onSet: (enabled: boolean) => Promise<void>;
+  /** The entry belongs to another installation and is left alone. */
+  taken?: boolean;
   title: string;
 }) {
   return (
@@ -1005,7 +1260,9 @@ function ShortcutSetting({
         ) : null}
       </div>
       <div className="shortcut-actions">
-        {exists ? (
+        {taken ? (
+          <span className="taken-state">另一套安装在用</span>
+        ) : exists ? (
           <>
             <button
               aria-label={`修复${title}`}
@@ -1379,12 +1636,12 @@ function ConfirmDialog({
   title
 }: {
   busy?: boolean;
-  confirmLabel: string;
+  confirmLabel?: string;
   danger?: boolean;
   description: string;
   icon: React.ReactNode;
   onCancel: () => void;
-  onConfirm: () => void;
+  onConfirm?: () => void;
   title: string;
 }) {
   const titleId = useId();
@@ -1437,14 +1694,23 @@ function ConfirmDialog({
         <p id={descriptionId}>{description}</p>
         <div className="dialog-actions">
           <button className="button secondary" disabled={busy} onClick={onCancel} ref={cancelRef} type="button">取消</button>
-          <button className={danger ? "button danger" : "button primary"} disabled={busy} onClick={onConfirm} type="button">
-            {busy ? <LoaderCircle className="spin" size={15} /> : null}
-            {confirmLabel}
-          </button>
+          {onConfirm ? (
+            <button className={danger ? "button danger" : "button primary"} disabled={busy} onClick={onConfirm} type="button">
+              {busy ? <LoaderCircle className="spin" size={15} /> : null}
+              {confirmLabel}
+            </button>
+          ) : null}
         </div>
       </section>
     </div>
   );
+}
+
+/** Name the app a switch will start by its source, so a portable and an
+ * official copy with the same version number cannot be confused. */
+function switchTargetLabel(official: boolean, version: string | null) {
+  if (official) return version ? `官方版 ${version}` : "官方版";
+  return version ? `便携版 ${version}` : "最新便携版";
 }
 
 function ResultState({
@@ -1494,5 +1760,5 @@ function clamp(value: number, min: number, max: number) {
 }
 
 function errorMessage(cause: unknown, fallback: string) {
-  return cause instanceof Error ? cause.message : fallback;
+  return cause instanceof Error ? cause.message : typeof cause === "string" && cause.trim() ? cause : fallback;
 }

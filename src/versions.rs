@@ -285,6 +285,14 @@ fn detect_entrypoint(version_dir: &Path) -> Option<(AppKind, PathBuf)> {
     codex.is_file().then_some((AppKind::Codex, codex))
 }
 
+/// App inside `root/versions/<version>`; ChatGPT wins when both exist.
+pub fn installed_app_kind(root: &Path, version: &str) -> Option<AppKind> {
+    if !is_version_name(version) {
+        return None;
+    }
+    detect_entrypoint(&root.join("versions").join(version)).map(|(kind, _)| kind)
+}
+
 pub fn is_version_name(version: &str) -> bool {
     parse_version(version).is_some()
 }

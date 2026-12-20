@@ -128,9 +128,21 @@ pub fn cached_update_decision(cfg: &Config, product_name: &str) -> Option<Update
 /// Force a check regardless of policy/suppression. Use this when the user
 /// explicitly clicks "Check for updates".
 pub fn check_now(cfg: &Config, product_id: &str) -> UpdateDecision {
-    match store::resolve_latest_product(cfg.fetcher, product_id) {
+    decision_from_lookup(cfg, store::resolve_latest_product(cfg.fetcher, product_id))
+}
+
+/// The decision for one lookup on Microsoft's servers. A failed lookup is
+/// described in Chinese here, without the English chain and its request URLs
+/// but with the cause and error code, for portable and official screens.
+pub fn decision_from_lookup(
+    cfg: &Config,
+    lookup: anyhow::Result<store::ResolvedProduct>,
+) -> UpdateDecision {
+    match lookup {
         Ok(product) => decision_from_product(cfg, product),
-        Err(e) => UpdateDecision::Error(format!("{:#}", e)),
+        Err(e) => UpdateDecision::Error(crate::microsoft_error::update_check_failed(&format!(
+            "{e:#}"
+        ))),
     }
 }
 
@@ -207,15 +219,122 @@ pub fn record_auto_check(cfg: &mut Config, decision: &UpdateDecision) {
     }
 }
 
+// -- Official (Windows-registered) package ---------------------------------
+
+/// Fixed Microsoft Store product page for the desktop app. Official installs
+/// are updated there; the assistant never deploys the package itself.
+pub const OFFICIAL_STORE_URI: &str = "ms-windows-store://pdp/?productid=9PLM9XGG6VKS";
+
+/// Adapt a Store decision for an official install whose `current_version`
+/// was just set to the live registered version.
+///
+/// FE3 sometimes answers with an older build than one it reported before.
+/// The Store page still delivers the newer build, so a known newer version
+/// stays offered; a lower answer is never taken as proof of being current.
+pub fn official_decision(cfg: &Config, decision: UpdateDecision, manual: bool) -> UpdateDecision {
+    let decision = match decision {
+        UpdateDecision::Unavailable {
+            current,
+            latest,
+            product_name,
+            ..
+        } => {
+            if version_gt(&latest, &current) {
+                UpdateDecision::Available {
+                    current,
+                    latest,
+                    product_name,
+                }
+            } else {
+                UpdateDecision::UpToDate {
+                    version: current,
+                    product_name,
+                }
+            }
+        }
+        other => other,
+    };
+    if let UpdateDecision::Available { latest, .. } = &decision {
+        if !manual && cfg.skipped_version.as_deref() == Some(latest.as_str()) {
+            return UpdateDecision::Skipped {
+                reason: format!("version {latest} skipped by user"),
+            };
+        }
+    }
+    decision
+}
+
+/// What the registration looks like after the user went to the Store.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum OfficialUpdateOutcome {
+    /// The registered version reached the version the user went to get.
+    Updated { version: String },
+    /// The registration changed but is still below the target.
+    Partial { version: String, latest: String },
+    /// Nothing changed yet: the Store may still be downloading or installing.
+    Pending { version: String },
+    /// Already at the target before the Store was opened (for example a
+    /// background Store update). Not reported as an update by the assistant.
+    AlreadyCurrent { version: String },
+    /// The package is no longer registered for this user.
+    Missing,
+}
+
+/// Compare the registration seen when the Store was opened (`baseline`) with
+/// the current one. Only a real registration change counts as success; the
+/// Store's own answers are never used here.
+pub fn reconcile_official_update(
+    baseline: &str,
+    target: &str,
+    registered: Option<&str>,
+) -> OfficialUpdateOutcome {
+    let Some(now) = registered else {
+        return OfficialUpdateOutcome::Missing;
+    };
+    let version = now.to_string();
+    if !version_gt(target, baseline) {
+        return OfficialUpdateOutcome::AlreadyCurrent { version };
+    }
+    if !version_gt(target, now) {
+        return OfficialUpdateOutcome::Updated { version };
+    }
+    if now == baseline {
+        return OfficialUpdateOutcome::Pending { version };
+    }
+    OfficialUpdateOutcome::Partial {
+        version,
+        latest: target.to_string(),
+    }
+}
+
+/// Record a registration observed by the assistant. A changed version clears
+/// reminders aimed at the previous one.
+pub fn record_official_version(cfg: &mut Config, registered: &str) -> bool {
+    if cfg.current_version == registered {
+        return false;
+    }
+    cfg.current_version = registered.to_string();
+    if cfg
+        .skipped_version
+        .as_deref()
+        .is_some_and(|skipped| !version_gt(skipped, registered))
+    {
+        cfg.skipped_version = None;
+    }
+    true
+}
+
 // -- Launcher self-update check -------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)] // Skipped/Error fields are reserved for future logging.
 pub enum LauncherDecision {
     /// Skipped (policy=Never, snoozed, within cooldown, or skip-this-version match).
     Skipped { reason: String },
-    /// We're on the latest tag.
-    UpToDate { version: String },
+    /// No newer tag is published. `current` is the running launcher and
+    /// `latest` the published tag, which may be older than a local build.
+    UpToDate { current: String, latest: String },
     /// A newer tag is published. `release_url` is the GitHub Releases page.
     Available {
         current: String,
@@ -296,25 +415,29 @@ pub fn launcher_auto_check_will_query(cfg: &Config) -> bool {
 
 /// Force a launcher-update check regardless of policy/snooze/cooldown.
 pub fn check_launcher_now() -> LauncherDecision {
-    let current = env!("CARGO_PKG_VERSION").to_string();
     match fetch_latest_launcher_tag() {
-        Ok(tag) => {
-            // Strip "v" prefix if present (we tag releases as v0.1.0 but
-            // CARGO_PKG_VERSION is plain 0.1.0).
-            let latest_ver = tag.trim_start_matches('v').to_string();
-            if version_gt(&latest_ver, &current) {
-                LauncherDecision::Available {
-                    current,
-                    latest: latest_ver,
-                    release_url: format!("https://github.com/{LAUNCHER_REPO}/releases/tag/{tag}"),
-                }
-            } else {
-                LauncherDecision::UpToDate {
-                    version: latest_ver,
-                }
-            }
-        }
+        Ok(tag) => launcher_decision_from_tag(env!("CARGO_PKG_VERSION"), &tag),
         Err(e) => LauncherDecision::Error(format!("{e:#}")),
+    }
+}
+
+/// Compare the running launcher with the latest published tag. The running
+/// version is always reported as current, even when GitHub still lists an
+/// older release than this build.
+pub fn launcher_decision_from_tag(current: &str, tag: &str) -> LauncherDecision {
+    // Releases are tagged v0.1.0 while CARGO_PKG_VERSION is plain 0.1.0.
+    let latest = tag.trim_start_matches('v').to_string();
+    if version_gt(&latest, current) {
+        LauncherDecision::Available {
+            current: current.to_string(),
+            latest,
+            release_url: format!("https://github.com/{LAUNCHER_REPO}/releases/tag/{tag}"),
+        }
+    } else {
+        LauncherDecision::UpToDate {
+            current: current.to_string(),
+            latest,
+        }
     }
 }
 
@@ -421,8 +544,8 @@ pub fn record_launcher_check(cfg: &mut Config, decision: &LauncherDecision) {
         LauncherDecision::Available { latest, .. } => {
             cfg.known_latest_launcher = Some(latest.clone());
         }
-        LauncherDecision::UpToDate { version } => {
-            cfg.known_latest_launcher = Some(version.clone());
+        LauncherDecision::UpToDate { latest, .. } => {
+            cfg.known_latest_launcher = Some(latest.clone());
         }
         LauncherDecision::Skipped { .. } | LauncherDecision::Error(_) => {}
     }
@@ -651,9 +774,127 @@ mod tests {
         assert!(!launcher_auto_check_will_query(&cfg));
     }
 
+    fn product(version: &str) -> store::ResolvedProduct {
+        store::ResolvedProduct {
+            title: "ChatGPT".into(),
+            version: version.into(),
+        }
+    }
+
+    fn official_check(
+        cfg: &mut Config,
+        registered: &str,
+        store: &str,
+        manual: bool,
+    ) -> UpdateDecision {
+        cfg.runtime = crate::config::AppRuntime::Official;
+        record_official_version(cfg, registered);
+        let decision = official_decision(cfg, decision_from_product(cfg, product(store)), manual);
+        record_auto_check(cfg, &decision);
+        decision
+    }
+
+    #[test]
+    fn official_update_compares_the_registered_version_with_the_store() {
+        let mut cfg = test_config();
+        cfg.known_latest = None;
+        let decision = official_check(&mut cfg, "26.1215.4371.0", "26.1215.5372.0", false);
+        assert!(matches!(
+            decision,
+            UpdateDecision::Available { ref current, ref latest, .. }
+                if current == "26.1215.4371.0" && latest == "26.1215.5372.0"
+        ));
+        assert_eq!(cfg.known_latest.as_deref(), Some("26.1215.5372.0"));
+    }
+
+    #[test]
+    fn official_update_ignores_an_older_store_answer() {
+        // FE3 alternates between 4371 and 5372. The lower answer neither hides
+        // the update nor pretends the registration is current.
+        let mut cfg = test_config();
+        cfg.known_latest = Some("26.1215.5372.0".into());
+        let decision = official_check(&mut cfg, "26.1215.4371.0", "26.1215.4371.0", false);
+        assert!(matches!(
+            decision,
+            UpdateDecision::Available { ref latest, .. } if latest == "26.1215.5372.0"
+        ));
+        assert_eq!(cfg.current_version, "26.1215.4371.0");
+
+        let after_store = official_check(&mut cfg, "26.1215.5372.0", "26.1215.4371.0", false);
+        assert!(matches!(
+            after_store,
+            UpdateDecision::UpToDate { ref version, .. } if version == "26.1215.5372.0"
+        ));
+    }
+
+    #[test]
+    fn official_update_honors_skip_only_for_automatic_checks() {
+        let mut cfg = test_config();
+        cfg.known_latest = None;
+        cfg.skipped_version = Some("26.1215.5372.0".into());
+        assert!(matches!(
+            official_check(&mut cfg, "26.1215.4371.0", "26.1215.5372.0", false),
+            UpdateDecision::Skipped { .. }
+        ));
+        assert!(matches!(
+            official_check(&mut cfg, "26.1215.4371.0", "26.1215.5372.0", true),
+            UpdateDecision::Available { .. }
+        ));
+        // Reaching the skipped version clears the skip.
+        assert!(record_official_version(&mut cfg, "26.1215.5372.0"));
+        assert_eq!(cfg.skipped_version, None);
+        assert!(!record_official_version(&mut cfg, "26.1215.5372.0"));
+    }
+
+    #[test]
+    fn store_return_is_reconciled_against_the_registration_only() {
+        use OfficialUpdateOutcome::*;
+        let (old, new) = ("26.1215.4371.0", "26.1215.5372.0");
+        assert_eq!(
+            reconcile_official_update(old, new, Some(new)),
+            Updated {
+                version: new.into()
+            }
+        );
+        // The Store page was closed or is still installing.
+        assert_eq!(
+            reconcile_official_update(old, new, Some(old)),
+            Pending {
+                version: old.into()
+            }
+        );
+        assert_eq!(
+            reconcile_official_update(old, new, Some("26.1215.5000.0")),
+            Partial {
+                version: "26.1215.5000.0".into(),
+                latest: new.into()
+            }
+        );
+        // A newer build than the target also counts.
+        assert_eq!(
+            reconcile_official_update(old, new, Some("26.1216.1.0")),
+            Updated {
+                version: "26.1216.1.0".into()
+            }
+        );
+        // A background Store update finished before the user clicked.
+        assert_eq!(
+            reconcile_official_update(new, new, Some(new)),
+            AlreadyCurrent {
+                version: new.into()
+            }
+        );
+        assert_eq!(reconcile_official_update(old, new, None), Missing);
+        assert_eq!(
+            OFFICIAL_STORE_URI,
+            "ms-windows-store://pdp/?productid=9PLM9XGG6VKS"
+        );
+    }
+
     fn test_config() -> Config {
         Config {
             install_mode: InstallMode::User,
+            runtime: crate::config::AppRuntime::Portable,
             current_version: "1.0.0".into(),
             update_policy: UpdatePolicy::Daily,
             last_check_unix: None,

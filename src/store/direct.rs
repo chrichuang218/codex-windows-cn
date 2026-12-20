@@ -54,10 +54,52 @@ pub(super) fn download_latest(
     dest_dir: &Path,
     progress: &mut dyn FnMut(u64, Option<u64>) -> Result<()>,
 ) -> Result<DownloadResult> {
+    download_resolved(
+        product_id,
+        dest_dir,
+        &|_| Ok(()),
+        progress,
+        Ending::Buffered,
+    )
+}
+
+/// Resolve first and download only if `accept` takes the resolved version.
+/// Used by the official-package flow: the file is written to disk before it
+/// is closed, the same way a local package is copied (see [`Ending`]).
+pub(super) fn download_latest_if(
+    product_id: &str,
+    dest_dir: &Path,
+    accept: &dyn Fn(&str) -> Result<()>,
+    progress: &mut dyn FnMut(u64, Option<u64>) -> Result<()>,
+) -> Result<DownloadResult> {
+    download_resolved(product_id, dest_dir, accept, progress, Ending::OnDisk)
+}
+
+/// How a finished download is closed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// Portable installs: unchanged, the data may still sit in Windows'
+    /// write cache when the file is closed.
+    Buffered,
+    /// Official packages: `sync_all` before closing, like
+    /// `official_package::copy_into`. Measured on Windows, a verified copy
+    /// written this way was renamed into the package folder at once, while
+    /// the same build downloaded without it waited minutes in that rename.
+    OnDisk,
+}
+
+fn download_resolved(
+    product_id: &str,
+    dest_dir: &Path,
+    accept: &dyn Fn(&str) -> Result<()>,
+    progress: &mut dyn FnMut(u64, Option<u64>) -> Result<()>,
+    ending: Ending,
+) -> Result<DownloadResult> {
     let (url, moniker, version) = resolve_url(product_id)?;
+    accept(&version)?;
     std::fs::create_dir_all(dest_dir)?;
     let dest = dest_dir.join(format!("{moniker}.msix"));
-    download_url(&url, &dest, progress)?;
+    download_url(&url, &dest, progress, ending)?;
     Ok(DownloadResult {
         msix_path: dest,
         moniker,
@@ -127,6 +169,7 @@ fn download_url(
     url: &str,
     dest: &Path,
     progress: &mut dyn FnMut(u64, Option<u64>) -> Result<()>,
+    ending: Ending,
 ) -> Result<()> {
     let client = download_http_client()?;
     let mut resp = client.get(url).send()?.error_for_status()?;
@@ -145,7 +188,15 @@ fn download_url(
         written += n as u64;
         progress(written, total)?;
     }
-    file.flush()?;
+    if ending == Ending::Buffered {
+        file.flush()?;
+        return Ok(());
+    }
+    use crate::official_package::traced;
+    traced("下载内容写入磁盘（关闭文件前）", || {
+        file.sync_all()
+    })?;
+    traced("关闭下载文件", || drop(file));
     Ok(())
 }
 

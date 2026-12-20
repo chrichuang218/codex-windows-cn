@@ -74,6 +74,18 @@ pub fn download_latest(
     }
 }
 
+/// Like [`download_latest`] with the Direct fetcher, but nothing is
+/// downloaded unless `accept` takes the version Microsoft resolved. The
+/// official-package flow uses it so an older answer never costs a download.
+pub fn download_latest_if(
+    product_id: &str,
+    dest_dir: &Path,
+    accept: &dyn Fn(&str) -> Result<()>,
+    progress: &mut dyn FnMut(u64, Option<u64>) -> Result<()>,
+) -> Result<DownloadResult> {
+    direct::download_latest_if(product_id, dest_dir, accept, progress)
+}
+
 /// Resolve the latest available version string without downloading the MSIX.
 /// Used by the update checker. Currently Direct-only — winget has no
 /// cheap version-query path that doesn't also trigger a download under

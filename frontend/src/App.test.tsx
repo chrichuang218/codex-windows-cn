@@ -6,23 +6,32 @@ import type {
   AppBridge,
   AppStatus,
   InstallEvent,
+  InstallRequest,
   InstallerDefaults,
   LaunchInstalledRequest,
   LaunchRequest,
   LauncherUpdateEvent,
+  OfficialInstallMethod,
+  OfficialInstallResult,
+  OfficialPackageEvent,
+  OfficialPackageSource,
+  OfficialSetupRequest,
   ProxyLaunchResult,
+  ProxyLaunchStatus,
+  RuntimeStatus,
   UninstallEvent,
   UpdateEvent,
   VersionInventory
 } from "./bridge";
 
 const installerDefaults: InstallerDefaults = {
+  officialRoot: "C:\\Users\\tester\\AppData\\Local\\Programs\\CodexWindowsCN",
   recommendedMode: "user",
   recommendedFetcher: "direct",
   modes: [
     {
       mode: "portable",
-      label: "便携模式",
+      label: "自选文件夹",
       defaultRoot: "D:\\Tools\\CodexPortable",
       createShortcut: false,
       createDesktopShortcut: false,
@@ -102,6 +111,7 @@ const versionInventory: VersionInventory = {
   updatePolicy: "daily",
   desktopShortcutExists: false,
   assistantDesktopShortcutExists: false,
+  takenEntries: [],
   fetcher: "direct",
   useCurrentJunction: true,
   versions: [
@@ -330,7 +340,7 @@ describe("Codex Windows 中文助手 shell", () => {
   test("first launch presents a single-window Chinese assistant shell", async () => {
     render(<App bridge={makeBridge({ installed: false })} />);
 
-    expect(await screen.findByRole("heading", { name: "欢迎使用 Codex Windows 中文助手" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "选择安装方式" })).toBeVisible();
     expect(screen.getByRole("heading", { name: "Codex Windows 中文助手" })).toBeVisible();
     expect(screen.queryByRole("heading", { name: "Codex Updater" })).toBeNull();
     expect(screen.getByLabelText("当前页面")).toHaveTextContent("欢迎");
@@ -361,7 +371,7 @@ describe("Codex Windows 中文助手 shell", () => {
       resolveStatus?.(appStatus);
     });
 
-    expect(await screen.findByRole("heading", { name: "欢迎使用 Codex Windows 中文助手" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "选择安装方式" })).toBeVisible();
   });
 
   test("React loading preserves the preboot presentation without a visual jump", () => {
@@ -380,7 +390,7 @@ describe("Codex Windows 中文助手 shell", () => {
   test("first launch is a focused installer window, not a sidebar workspace", async () => {
     render(<App bridge={makeBridge({ installed: false })} />);
 
-    expect(await screen.findByRole("heading", { name: "欢迎使用 Codex Windows 中文助手" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "选择安装方式" })).toBeVisible();
     expect(screen.getByText("中文安装更新助手")).toBeVisible();
     expect(screen.queryByLabelText("产品信息")).toBeNull();
     expect(screen.queryByRole("heading", { name: "Codex 已就绪" })).toBeNull();
@@ -391,10 +401,13 @@ describe("Codex Windows 中文助手 shell", () => {
   test("first launch offers one clear installation entry point", async () => {
     render(<App bridge={makeBridge({ installed: false })} />);
 
-    expect(await screen.findByRole("heading", { name: "欢迎使用 Codex Windows 中文助手" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "选择安装方式" })).toBeVisible();
 
-    expect(screen.getByRole("button", { name: "开始安装" })).toBeEnabled();
-    expect(screen.getByText("官方 Microsoft Store 分发")).toBeVisible();
+    // Two methods, official recommended and preselected; nothing else to do here.
+    expect(screen.getByRole("button", { name: /^官方安装\s*推荐/ })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: /^便携版/ })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getAllByRole("button", { name: /官方安装|便携版/ })).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "下一步" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "更新" })).toBeNull();
     expect(screen.queryByRole("button", { name: "启动" })).toBeNull();
   });
@@ -415,15 +428,15 @@ describe("Codex Windows 中文助手 shell", () => {
 
     render(<App bridge={bridge} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "开始安装" }));
-    expect(await screen.findByRole("heading", { name: "选择安装范围" })).toBeVisible();
+    await choosePortableInstall();
+    expect(await screen.findByRole("heading", { name: "便携版放在哪里" })).toBeVisible();
     expect(screen.getByLabelText("当前页面")).toHaveTextContent("步骤 1 / 3");
     expect(screen.getByRole("button", { name: /当前用户/ })).toHaveAttribute(
       "aria-pressed",
       "true"
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /便携模式/ }));
+    fireEvent.click(screen.getByRole("button", { name: /自选文件夹/ }));
     fireEvent.click(screen.getByRole("button", { name: "下一步" }));
     expect(await screen.findByRole("heading", { name: "安装位置" })).toBeVisible();
     expect(screen.getByDisplayValue("D:\\Tools\\CodexPortable")).toBeVisible();
@@ -463,7 +476,7 @@ describe("Codex Windows 中文助手 shell", () => {
     });
 
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "开始安装" }));
+    await choosePortableInstall();
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "安装" }));
@@ -502,9 +515,60 @@ describe("Codex Windows 中文助手 shell", () => {
       });
     });
 
-    expect(await screen.findByText("ChatGPT 已安装")).toBeVisible();
+    expect(await screen.findByText("ChatGPT 便携版已安装")).toBeVisible();
     expect(screen.getByText("版本 1.2.0")).toBeVisible();
     expect(screen.queryByRole("heading", { name: "安装进度" })).toBeNull();
+  });
+
+  test("completion names the app in the target folder, not the installer folder", async () => {
+    let emitInstallEvent: ((event: InstallEvent) => void) | null = null;
+    const bridge = makeBridge({
+      installed: false,
+      // A fresh installer has no config next to it.
+      getVersionInventory: async () => {
+        throw new Error("读取已安装版本失败");
+      },
+      onInstallEvent: (handler) => {
+        emitInstallEvent = handler;
+        return () => {};
+      }
+    });
+
+    render(<App bridge={bridge} />);
+    await choosePortableInstall();
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    fireEvent.click(await screen.findByRole("button", { name: "安装" }));
+
+    act(() => {
+      emitInstallEvent?.({
+        kind: "progress",
+        title: "正在复制本地安装包",
+        detail: "120 / 600 MB",
+        progress: 0.2,
+        version: null,
+        message: null
+      });
+    });
+    expect(await screen.findByRole("heading", { name: "正在复制本地安装包" })).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "正在下载" })).toBeNull();
+
+    act(() => {
+      emitInstallEvent?.({
+        kind: "done",
+        title: "安装完成",
+        detail: "已安装 ChatGPT 便携版 26.1215.4371.0",
+        progress: 1,
+        version: "26.1215.4371.0",
+        message: null,
+        productName: "ChatGPT"
+      });
+    });
+
+    expect(await screen.findByText("ChatGPT 便携版已安装")).toBeVisible();
+    expect(screen.queryByText("Codex 便携版已安装")).toBeNull();
+    expect(screen.getByRole("button", { name: "启动 ChatGPT" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "启动 Codex" })).toBeNull();
   });
 
   test("launches from the just-installed root after installation completes", async () => {
@@ -526,8 +590,8 @@ describe("Codex Windows 中文助手 shell", () => {
     });
 
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "开始安装" }));
-    fireEvent.click(await screen.findByRole("button", { name: /便携模式/ }));
+    await choosePortableInstall();
+    fireEvent.click(await screen.findByRole("button", { name: /自选文件夹/ }));
     fireEvent.click(screen.getByRole("button", { name: "下一步" }));
     expect(await screen.findByRole("heading", { name: "安装位置" })).toBeVisible();
     fireEvent.change(screen.getByDisplayValue("D:\\Tools\\CodexPortable"), {
@@ -571,7 +635,7 @@ describe("Codex Windows 中文助手 shell", () => {
     });
 
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "开始安装" }));
+    await choosePortableInstall();
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "安装" }));
@@ -595,7 +659,7 @@ describe("Codex Windows 中文助手 shell", () => {
     });
 
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "开始安装" }));
+    await choosePortableInstall();
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "安装" }));
@@ -621,7 +685,7 @@ describe("Codex Windows 中文助手 shell", () => {
     });
 
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "开始安装" }));
+    await choosePortableInstall();
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "安装" }));
@@ -646,7 +710,7 @@ describe("Codex Windows 中文助手 shell", () => {
     });
 
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "开始安装" }));
+    await choosePortableInstall();
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "安装" }));
@@ -672,7 +736,7 @@ describe("Codex Windows 中文助手 shell", () => {
     });
 
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "开始安装" }));
+    await choosePortableInstall();
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "安装" }));
@@ -706,7 +770,7 @@ describe("Codex Windows 中文助手 shell", () => {
     });
 
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "开始安装" }));
+    await choosePortableInstall();
     fireEvent.click(await screen.findByRole("button", { name: /所有用户/ }));
     fireEvent.click(screen.getByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
@@ -836,7 +900,7 @@ describe("Codex Windows 中文助手 shell", () => {
       }
     });
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "开始安装" }));
+    await choosePortableInstall();
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
 
@@ -858,6 +922,80 @@ describe("Codex Windows 中文助手 shell", () => {
     await waitFor(() => expect(submittedFetcher).toBe("winget"));
   });
 
+  test("local MSIX install asks for the file and sends the chosen path", async () => {
+    const requests: InstallRequest[] = [];
+    const chosen = "D:\\Downloads\\OpenAI.Codex_26.1215.5372.0_x64__2p2nqsd0c76g0.msix";
+    const pickLocalMsix = vi.fn(async () => chosen);
+    const bridge = makeBridge({
+      installed: false,
+      pickLocalMsix,
+      startInstall: async (request) => {
+        requests.push(request);
+        return { accepted: true, cancellable: true };
+      }
+    });
+    render(<App bridge={bridge} />);
+    await choosePortableInstall();
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    fireEvent.click(await screen.findByRole("button", { name: "高级选项" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "下载方式" }), {
+      target: { value: "localFile" }
+    });
+
+    // Without a file the install cannot start, instead of failing at once.
+    const field = screen.getByRole("textbox", { name: "本地 MSIX 文件" });
+    expect(field).toHaveValue("");
+    expect(screen.getByRole("button", { name: "安装" })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "选择文件" }));
+    await waitFor(() => expect(field).toHaveValue(chosen));
+    expect(pickLocalMsix).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "安装" }));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0]).toMatchObject({ fetcher: "localFile", localMsix: chosen });
+  });
+
+  test("other download methods never send a stale local MSIX path", async () => {
+    const requests: InstallRequest[] = [];
+    const bridge = makeBridge({
+      installed: false,
+      startInstall: async (request) => {
+        requests.push(request);
+        return { accepted: true, cancellable: true };
+      }
+    });
+    render(<App bridge={bridge} />);
+    await choosePortableInstall();
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    fireEvent.click(await screen.findByRole("button", { name: "高级选项" }));
+    const fetcher = screen.getByRole("combobox", { name: "下载方式" });
+    fireEvent.change(fetcher, { target: { value: "localFile" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "本地 MSIX 文件" }), {
+      target: { value: "D:\\pkg.msix" }
+    });
+    fireEvent.change(fetcher, { target: { value: "direct" } });
+    expect(screen.queryByRole("textbox", { name: "本地 MSIX 文件" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "安装" }));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0]).toMatchObject({ fetcher: "direct", localMsix: null });
+  });
+
+  test("a rejected install start shows the backend's Chinese reason", async () => {
+    const bridge = makeBridge({
+      installed: false,
+      // Tauri rejects commands with the error string, not an Error object.
+      startInstall: () => Promise.reject("使用本地 MSIX 时需要选择文件")
+    });
+    render(<App bridge={bridge} />);
+    await choosePortableInstall();
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    fireEvent.click(await screen.findByRole("button", { name: "安装" }));
+    expect(await screen.findByText("使用本地 MSIX 时需要选择文件")).toBeVisible();
+  });
+
   test("installer error screen copies the failure details", async () => {
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
@@ -868,7 +1006,7 @@ describe("Codex Windows 中文助手 shell", () => {
       }
     });
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "开始安装" }));
+    await choosePortableInstall();
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
     fireEvent.click(await screen.findByRole("button", { name: "安装" }));
@@ -1074,14 +1212,84 @@ describe("Codex Windows 中文助手 shell", () => {
     fireEvent.click(await screen.findByRole("button", { name: "启动 Codex 1.0.0" }));
 
     expect(await screen.findByRole("heading", { name: "切换运行版本" })).toBeVisible();
-    expect(screen.getByText(/当前正在运行 1.2.0/)).toBeVisible();
+    expect(screen.getByText(/当前正在运行 1.2.0。.*再启动便携版 1.0.0。/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "关闭并切换" }));
 
     expect(await screen.findByText("已切换到 Codex 1.0.0")).toBeVisible();
     expect(launchRequests).toEqual([
       { version: "1.0.0", switchRunning: false },
-      { version: "1.0.0", switchRunning: true }
+      { version: "1.0.0", switchRunning: true, confirmedRunning: ["1.2.0"] }
     ]);
+  });
+
+  test("a portable launch names its target when the official app with the same number is running", async () => {
+    const launchRequests: LaunchRequest[] = [];
+    const bridge = makeBridge({
+      installed: true,
+      launchCodex: async (request) => {
+        if (request) launchRequests.push(request);
+        return {
+          launched: false,
+          switchRequired: true,
+          version: "26.1215.4371.0",
+          productName: "ChatGPT",
+          runningVersions: ["官方版 26.1215.4371.0"],
+          message: "需要先关闭正在运行的应用"
+        };
+      }
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "启动 ChatGPT" }));
+    expect(await screen.findByRole("heading", { name: "切换运行版本" })).toBeVisible();
+    expect(
+      screen.getByText(/当前正在运行 官方版 26.1215.4371.0。.*再启动便携版 26.1215.4371.0。/)
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(launchRequests).toHaveLength(1);
+  });
+
+  test("official switch confirmations and retries never send a portable version", async () => {
+    const launchRequests: (LaunchRequest | undefined)[] = [];
+    const bridge = makeBridge({
+      installed: true,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime("26.1215.4371.0"),
+      launchCodex: async (request) => {
+        launchRequests.push(request);
+        // First attempt and the confirmed close request still see the
+        // portable app; the automatic retry after it exits succeeds.
+        if (launchRequests.length <= 2) {
+          return {
+            launched: false,
+            switchRequired: true,
+            version: "26.1215.4371.0",
+            productName: "ChatGPT",
+            runningVersions: ["便携版 26.1215.4371.0"],
+            message: "需要先关闭正在运行的应用"
+          };
+        }
+        return { ...launchedResult, version: "26.1215.4371.0", message: "已启动 ChatGPT 26.1215.4371.0" };
+      }
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "启动 ChatGPT" }));
+    expect(await screen.findByRole("heading", { name: "切换运行版本" })).toBeVisible();
+    expect(
+      screen.getByText(/当前正在运行 便携版 26.1215.4371.0。.*再启动官方版 26.1215.4371.0。/)
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "关闭并切换" }));
+
+    expect(await screen.findByRole("heading", { name: "等待当前应用退出" })).toBeVisible();
+    expect(screen.getByText(/助手会自动启动官方版 26.1215.4371.0。/)).toBeVisible();
+    expect(await screen.findByText("已启动 ChatGPT 26.1215.4371.0", undefined, { timeout: 4000 })).toBeVisible();
+    expect(launchRequests.length).toBeGreaterThanOrEqual(3);
+    for (const request of launchRequests) {
+      expect(request?.version ?? null).toBeNull();
+    }
+    expect(launchRequests[1]).toMatchObject({ switchRunning: true, confirmedRunning: ["便携版 26.1215.4371.0"] });
+    expect(launchRequests.at(-1)).toMatchObject({ switchRunning: false });
   });
 
   test("version deletion uses an in-app confirmation and protects running versions", async () => {
@@ -1479,7 +1687,7 @@ describe("Codex Windows 中文助手 shell", () => {
 
     expect(await screen.findByRole("button", { name: "概览" })).toBeVisible();
     expect(screen.getByRole("heading", { name: "Codex Windows 中文助手" })).toBeVisible();
-    expect(screen.queryByRole("heading", { name: "欢迎使用 Codex Windows 中文助手" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "选择安装方式" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "版本" }));
     expect(await screen.findByText("未找到可启动版本")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "概览" }));
@@ -2027,7 +2235,1158 @@ describe("Codex Windows 中文助手 shell", () => {
     expect(await screen.findByRole("heading", { name: "保留与维护" })).toBeVisible();
     expect(screen.queryByText("发现启动器新版本")).toBeNull();
   });
+
+  test("official installer uses the registered package without downloading a portable copy", async () => {
+    let emitInstallEvent: ((event: InstallEvent) => void) | null = null;
+    const officialRequests: OfficialSetupRequest[] = [];
+    const launchRequests: LaunchInstalledRequest[] = [];
+    const startInstall = vi.fn(async () => ({ accepted: true, cancellable: true }));
+    const bridge = makeBridge({
+      installed: false,
+      startInstall,
+      getRuntimeStatus: async () => officialRuntime("26.1215.4371.0"),
+      startOfficialSetup: async (request) => {
+        officialRequests.push(request);
+        return { accepted: true, cancellable: false };
+      },
+      onInstallEvent: (handler) => {
+        emitInstallEvent = handler;
+        return () => {};
+      },
+      launchInstalledCodex: async (request) => {
+        launchRequests.push(request);
+        return launchedResult;
+      }
+    });
+
+    render(<App bridge={bridge} />);
+    expect(await screen.findByText("已检测到 ChatGPT 26.1215.4371.0")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+
+    expect(await screen.findByRole("heading", { name: "使用 Windows 中的 ChatGPT" })).toBeVisible();
+    expect(screen.getByDisplayValue(installerDefaults.officialRoot)).toBeVisible();
+    // No portable location, retention or comparison on the official path.
+    expect(screen.queryByRole("heading", { name: "便携版放在哪里" })).toBeNull();
+    expect(screen.queryByText(/保留/)).toBeNull();
+    fireEvent.click(screen.getByRole("checkbox", { name: "创建中文助手桌面快捷方式" }));
+    fireEvent.click(screen.getByRole("button", { name: "完成设置" }));
+
+    await waitFor(() => expect(officialRequests).toHaveLength(1));
+    expect(officialRequests[0]).toMatchObject({ createAssistantDesktopShortcut: true });
+    expect(startInstall).not.toHaveBeenCalled();
+
+    act(() => emitInstallEvent?.({
+      kind: "done", title: "设置完成", detail: "已使用 Windows 中的官方安装 26.1215.4371.0", progress: 1, version: "26.1215.4371.0", message: null
+    }));
+    expect(await screen.findByText("已设置官方安装")).toBeVisible();
+    expect(screen.getByText(/ChatGPT 26.1215.4371.0 由 Windows 管理/)).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "启动 ChatGPT" }));
+    await waitFor(() => expect(launchRequests).toHaveLength(1));
+    expect(launchRequests[0]).toEqual({ root: installerDefaults.officialRoot, useCurrentJunction: false });
+  });
+
+  test("official installer leaves entries another install already uses untouched", async () => {
+    const officialRequests: OfficialSetupRequest[] = [];
+    const bridge = makeBridge({
+      installed: false,
+      getRuntimeStatus: async () => officialRuntime("26.1215.4371.0"),
+      getOfficialSetupConflicts: async () => ["startMenu", "desktop", "uninstall"],
+      startOfficialSetup: async (request) => {
+        officialRequests.push(request);
+        return { accepted: true, cancellable: false };
+      }
+    });
+
+    render(<App bridge={bridge} />);
+    expect(await screen.findByText("已检测到 ChatGPT 26.1215.4371.0")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+    expect(await screen.findByRole("heading", { name: "使用 Windows 中的 ChatGPT" })).toBeVisible();
+
+    const startMenu = screen.getByRole("checkbox", { name: /创建开始菜单快捷方式/ });
+    await waitFor(() => expect(startMenu).toBeDisabled());
+    expect(startMenu).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /写入 Windows 卸载入口/ })).toBeDisabled();
+    // One note for all kept entries instead of a repeated line per checkbox.
+    expect(screen.getAllByText("已存在")).toHaveLength(3);
+    expect(
+      screen.getByText("开始菜单快捷方式、ChatGPT 桌面快捷方式、Windows 卸载入口已由另一套安装使用，本次保持原样。")
+    ).toBeVisible();
+    const assistantDesktop = screen.getByRole("checkbox", { name: "创建中文助手桌面快捷方式" });
+    expect(assistantDesktop).toBeEnabled();
+    fireEvent.click(assistantDesktop);
+
+    fireEvent.click(screen.getByRole("button", { name: "完成设置" }));
+    await waitFor(() => expect(officialRequests).toHaveLength(1));
+    expect(officialRequests[0]).toEqual({
+      root: installerDefaults.officialRoot,
+      createShortcut: false,
+      createDesktopShortcut: false,
+      createAssistantDesktopShortcut: true,
+      registerUninstall: false
+    });
+  });
+
+  test("official wizard downloads, installs and finishes in the folder the user chose", async () => {
+    let registered = false;
+    const custom = "D:\\工具 箱\\100% CodexCN";
+    const checked: string[] = [];
+    const statusRoots: (string | null)[] = [];
+    const startRoots: (string | null)[] = [];
+    const installRoots: (string | null)[] = [];
+    const folderRoots: (string | null)[] = [];
+    const forgetRoots: (string | null)[] = [];
+    const setupRequests: OfficialSetupRequest[] = [];
+    const launchRequests: LaunchInstalledRequest[] = [];
+    let emitPackage: ((event: OfficialPackageEvent) => void) | null = null;
+    let emitInstall: ((event: InstallEvent) => void) | null = null;
+    let customStatus: OfficialPackageEvent | null = null;
+    const bridge = makeBridge({
+      installed: false,
+      getRuntimeStatus: async () =>
+        registered ? officialRuntime("26.1215.5372.0") : { ...officialRuntime(null), runtime: null },
+      checkOfficialRoot: async (root) => {
+        checked.push(root);
+        return { root, isDefault: root === installerDefaults.officialRoot, existing: false };
+      },
+      onOfficialPackageEvent: (handler) => {
+        emitPackage = handler;
+        return () => {
+          emitPackage = null;
+        };
+      },
+      getOfficialPackageStatus: async (root) => {
+        statusRoots.push(root);
+        return root === custom ? customStatus : null;
+      },
+      startOfficialPackage: async (_source, root) => {
+        startRoots.push(root);
+        return true;
+      },
+      installOfficialPackage: async (method, root) => {
+        installRoots.push(root);
+        return { kind: "handedOver", method, baseline: null, target: "26.1215.5372.0", message: "请在 Windows 安装窗口中确认" };
+      },
+      openOfficialPackageFolder: async (root) => {
+        folderRoots.push(root);
+      },
+      forgetInstalledOfficialPackages: async (root) => {
+        forgetRoots.push(root);
+      },
+      startOfficialSetup: async (request) => {
+        setupRequests.push(request);
+        return { accepted: true, cancellable: false };
+      },
+      onInstallEvent: (handler) => {
+        emitInstall = handler;
+        return () => {};
+      },
+      launchInstalledCodex: async (request) => {
+        launchRequests.push(request);
+        return launchedResult;
+      }
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    expect(await screen.findByRole("heading", { name: "先安装官方应用" })).toBeVisible();
+    const field = screen.getByRole("textbox", { name: "助手安装位置" });
+    expect(field).toHaveValue(installerDefaults.officialRoot);
+
+    // The folder is chosen before anything is downloaded or picked.
+    fireEvent.change(field, { target: { value: custom } });
+    await waitFor(() => expect(checked).toContain(custom));
+    await waitFor(() => expect(statusRoots).toContain(custom));
+    const download = screen.getByRole("button", { name: "下载官方安装包" });
+    await waitFor(() => expect(download).toBeEnabled());
+    fireEvent.click(download);
+    await waitFor(() => expect(startRoots).toEqual([custom]));
+
+    // While the package is prepared the folder cannot change under it.
+    act(() => emitPackage?.(packageEvent({ phase: "downloading", message: "正在下载", done: 1, total: 4 })));
+    expect(field).toBeDisabled();
+    expect(screen.getByRole("button", { name: "浏览…" })).toBeDisabled();
+    expect(screen.getByText("正在处理安装包，完成或取消后才能更改位置。")).toBeVisible();
+
+    customStatus = readyPackage("26.1215.5372.0", null);
+    act(() => emitPackage?.(customStatus!));
+    expect(await screen.findByText("已校验 ChatGPT 26.1215.5372.0")).toBeVisible();
+    expect(field).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "打开文件位置" }));
+    await waitFor(() => expect(folderRoots).toEqual([custom]));
+    fireEvent.click(screen.getByRole("button", { name: "安装 ChatGPT" }));
+    await waitFor(() => expect(installRoots).toEqual([custom]));
+
+    registered = true;
+    fireEvent.click(screen.getAllByRole("button", { name: "重新检测" })[0]);
+    expect(await screen.findByRole("heading", { name: "使用 Windows 中的 ChatGPT" })).toBeVisible();
+    await waitFor(() => expect(forgetRoots).toEqual([custom]));
+    expect(screen.getByRole("textbox", { name: "助手安装位置" })).toHaveValue(custom);
+    const finish = screen.getByRole("button", { name: "完成设置" });
+    await waitFor(() => expect(finish).toBeEnabled());
+    fireEvent.click(finish);
+    await waitFor(() => expect(setupRequests).toHaveLength(1));
+    expect(setupRequests[0].root).toBe(custom);
+
+    act(() => emitInstall?.({
+      kind: "done", title: "设置完成", detail: "已使用 Windows 中的官方安装 26.1215.5372.0", progress: 1, version: "26.1215.5372.0", message: null
+    }));
+    expect(await screen.findByText("已设置官方安装")).toBeVisible();
+    expect(screen.getByText(custom)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "启动 ChatGPT" }));
+    await waitFor(() => expect(launchRequests).toEqual([{ root: custom, useCurrentJunction: false }]));
+    expect(statusRoots).not.toContain(null);
+  });
+
+  test("official wizard never shows or installs a package kept in a folder the user left", async () => {
+    const other = "E:\\Apps\\CodexWindowsCN";
+    const statusRoots: (string | null)[] = [];
+    const installOfficialPackage = vi.fn(async () => ({ kind: "rejected" as const, message: "" }));
+    const bridge = makeBridge({
+      installed: false,
+      getRuntimeStatus: async () => ({ ...officialRuntime(null), runtime: null }),
+      getOfficialPackageStatus: async (root) => {
+        statusRoots.push(root);
+        return root === installerDefaults.officialRoot ? readyPackage("26.1215.5372.0", null) : null;
+      },
+      installOfficialPackage
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    expect(await screen.findByText("已校验 ChatGPT 26.1215.5372.0")).toBeVisible();
+
+    fireEvent.change(screen.getByRole("textbox", { name: "助手安装位置" }), { target: { value: other } });
+    await waitFor(() => expect(screen.queryByText("已校验 ChatGPT 26.1215.5372.0")).toBeNull());
+    await waitFor(() => expect(statusRoots).toContain(other));
+    expect(screen.queryByRole("button", { name: "安装 ChatGPT" })).toBeNull();
+    await waitFor(() => expect(screen.getByRole("button", { name: "下载官方安装包" })).toBeEnabled());
+
+    // Back in the default folder, its package is offered again.
+    fireEvent.click(screen.getByRole("button", { name: "恢复默认位置" }));
+    expect(await screen.findByText("已校验 ChatGPT 26.1215.5372.0")).toBeVisible();
+    expect(installOfficialPackage).not.toHaveBeenCalled();
+    expect(statusRoots).not.toContain(null);
+  });
+
+  test("official wizard explains a refused folder and blocks setup and downloads until it is fixed", async () => {
+    const refused = "C:\\Program Files\\CodexCN";
+    const startOfficialSetup = vi.fn(async () => ({ accepted: true, cancellable: false }));
+    const startOfficialPackage = vi.fn(async () => true);
+    const reason = "不能放在“Program Files”中（C:\\Program Files），请换一个当前用户可写的普通文件夹，例如 D:\\Apps\\CodexWindowsCN";
+    const bridge = makeBridge({
+      installed: false,
+      getRuntimeStatus: async () => ({ ...officialRuntime(null), runtime: null }),
+      checkOfficialRoot: async (root) => {
+        // Tauri rejects with the backend's message as a plain string.
+        if (root === refused) throw reason;
+        return { root, isDefault: root === installerDefaults.officialRoot, existing: false };
+      },
+      startOfficialSetup,
+      startOfficialPackage
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    const field = await screen.findByRole("textbox", { name: "助手安装位置" });
+    fireEvent.change(field, { target: { value: refused } });
+    expect(await screen.findByRole("alert")).toHaveTextContent(reason);
+    expect(field).toHaveAttribute("aria-invalid", "true");
+    const download = screen.getByRole("button", { name: "下载官方安装包" });
+    expect(download).toBeDisabled();
+    expect(screen.getByRole("button", { name: "使用本地安装包" })).toBeDisabled();
+    fireEvent.click(download);
+    expect(startOfficialPackage).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "恢复默认位置" }));
+    await waitFor(() => expect(download).toBeEnabled());
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(startOfficialSetup).not.toHaveBeenCalled();
+  });
+
+  test("official wizard browses with the Windows folder dialog and keeps existing settings there", async () => {
+    const picked = "E:\\便携 工具\\CodexWindowsCN";
+    const answers: (string | null)[] = [null, picked];
+    const pickCalls: string[] = [];
+    const conflictRoots: (string | null)[] = [];
+    const setupRequests: OfficialSetupRequest[] = [];
+    const bridge = makeBridge({
+      installed: false,
+      getRuntimeStatus: async () => officialRuntime("26.1215.4371.0"),
+      pickOfficialRoot: async (current) => {
+        pickCalls.push(current);
+        return answers.shift() ?? null;
+      },
+      checkOfficialRoot: async (root) => ({
+        root,
+        isDefault: root === installerDefaults.officialRoot,
+        existing: root === picked
+      }),
+      getOfficialSetupConflicts: async (root) => {
+        conflictRoots.push(root);
+        return [];
+      },
+      startOfficialSetup: async (request) => {
+        setupRequests.push(request);
+        return { accepted: true, cancellable: false };
+      }
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    expect(await screen.findByRole("heading", { name: "使用 Windows 中的 ChatGPT" })).toBeVisible();
+    const field = screen.getByRole("textbox", { name: "助手安装位置" });
+
+    // Closing the dialog changes nothing.
+    fireEvent.click(screen.getByRole("button", { name: "浏览…" }));
+    await waitFor(() => expect(pickCalls).toHaveLength(1));
+    await waitFor(() => expect(screen.getByRole("button", { name: "浏览…" })).toBeEnabled());
+    expect(field).toHaveValue(installerDefaults.officialRoot);
+
+    fireEvent.click(screen.getByRole("button", { name: "浏览…" }));
+    await waitFor(() => expect(field).toHaveValue(picked));
+    expect(pickCalls).toEqual([installerDefaults.officialRoot, installerDefaults.officialRoot]);
+    expect(await screen.findByText("这里已有官方安装的助手设置，将沿用原来的更新设置。")).toBeVisible();
+    await waitFor(() => expect(conflictRoots).toContain(picked));
+
+    const finish = screen.getByRole("button", { name: "完成设置" });
+    await waitFor(() => expect(finish).toBeEnabled());
+    fireEvent.click(finish);
+    await waitFor(() => expect(setupRequests).toHaveLength(1));
+    expect(setupRequests[0].root).toBe(picked);
+  });
+
+  test("an installed official assistant always works in its own folder", async () => {
+    const roots: (string | null)[] = [];
+    const checkOfficialRoot = vi.fn(async (root: string) => ({ root, isDefault: true, existing: false }));
+    const bridge = makeBridge({
+      installed: true,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime("26.1215.4371.0"),
+      checkUpdateStatus: async () => officialUpdate("26.1215.4371.0", "26.1215.5372.0"),
+      checkOfficialRoot,
+      getOfficialPackageStatus: async (root) => {
+        roots.push(root);
+        return null;
+      },
+      startOfficialPackage: async (_source, root) => {
+        roots.push(root);
+        return true;
+      }
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "下载更新 26.1215.5372.0" }));
+    await waitFor(() => expect(roots.length).toBeGreaterThan(1));
+    expect(roots.every((root) => root === null)).toBe(true);
+    expect(checkOfficialRoot).not.toHaveBeenCalled();
+    expect(screen.queryByRole("textbox", { name: "助手安装位置" })).toBeNull();
+  });
+
+  test("official installer can still use the Store as a second choice and waits for Windows", async () => {
+    let registered = false;
+    const storeTargets: (string | null)[] = [];
+    const startInstall = vi.fn(async () => ({ accepted: true, cancellable: true }));
+    const bridge = makeBridge({
+      installed: false,
+      startInstall,
+      getRuntimeStatus: async () =>
+        registered ? officialRuntime("26.1215.5372.0") : { ...officialRuntime(null), runtime: null },
+      openOfficialStore: async (target) => {
+        storeTargets.push(target);
+        return { opened: true, registeredVersion: null, message: "已打开 Microsoft Store。完成更新或安装后回到助手，会自动重新检测。" };
+      }
+    });
+
+    render(<App bridge={bridge} />);
+    expect(await screen.findByText("尚未安装，下一步可由助手下载安装")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+
+    expect(await screen.findByRole("heading", { name: "先安装官方应用" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "完成设置" })).toBeDisabled();
+    // The Store stays available, but only as an explicit second choice.
+    expect(screen.getByRole("button", { name: "下载官方安装包" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "改用 Microsoft Store" }));
+    expect(await screen.findByText(/已打开 Microsoft Store/)).toBeVisible();
+    expect(storeTargets).toEqual([null]);
+    // Opening the Store is not an installation.
+    expect(screen.getByRole("button", { name: "完成设置" })).toBeDisabled();
+
+    registered = true;
+    fireEvent.click(screen.getByRole("button", { name: "重新检测" }));
+    expect(await screen.findByRole("heading", { name: "使用 Windows 中的 ChatGPT" })).toBeVisible();
+    expect(screen.getByText("ChatGPT 26.1215.5372.0")).toBeVisible();
+    expect(screen.getByRole("button", { name: "完成设置" })).toBeEnabled();
+    expect(startInstall).not.toHaveBeenCalled();
+  });
+
+  test("official workspace has one launch button and a Store fallback without portable pages", async () => {
+    let registeredVersion = "26.1215.4371.0";
+    const storeTargets: (string | null)[] = [];
+    const confirmations: [string, string][] = [];
+    const startUpdate = vi.fn(async () => ({ accepted: true }));
+    const launchRequests: (LaunchRequest | undefined)[] = [];
+    const bridge = makeBridge({
+      installed: true,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime(registeredVersion),
+      checkUpdateStatus: async () => officialUpdate("26.1215.4371.0", "26.1215.5372.0"),
+      startUpdate,
+      launchCodex: async (request) => {
+        launchRequests.push(request);
+        return { ...launchedResult, version: registeredVersion, message: `已启动 ChatGPT ${registeredVersion}` };
+      },
+      openOfficialStore: async (target) => {
+        storeTargets.push(target);
+        return { opened: true, registeredVersion, message: "已打开 Microsoft Store。完成更新或安装后回到助手，会自动重新检测。" };
+      },
+      confirmOfficialUpdate: async (baseline, target) => {
+        confirmations.push([baseline, target]);
+        return registeredVersion === target
+          ? { outcome: { kind: "updated", version: target }, finished: true, message: `ChatGPT 已更新到 ${target}` }
+          : { outcome: { kind: "pending", version: baseline }, finished: false, message: `Windows 中仍是 ${baseline}，Microsoft Store 可能还在下载` };
+      }
+    });
+
+    render(<App bridge={bridge} />);
+    expect(await screen.findByRole("heading", { name: "26.1215.4371.0" })).toBeVisible();
+    expect(screen.getByText("官方安装，由 Windows 管理")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "版本" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: /^(启动|回到) ChatGPT$/ })).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "启动 ChatGPT" }));
+    await waitFor(() => expect(launchRequests).toEqual([{ version: null, switchRunning: false }]));
+
+    expect(await screen.findByRole("button", { name: "下载更新 26.1215.5372.0" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "改用 Microsoft Store" }));
+    await waitFor(() => expect(storeTargets).toEqual(["26.1215.5372.0"]));
+    expect(startUpdate).not.toHaveBeenCalled();
+    expect(await screen.findByRole("button", { name: "重新检测" })).toBeVisible();
+
+    // The Store has not finished yet: no success, keep the recheck action.
+    fireEvent.focus(window);
+    expect(await screen.findByText(/Windows 中仍是 26.1215.4371.0/)).toBeVisible();
+    expect(confirmations).toContainEqual(["26.1215.4371.0", "26.1215.5372.0"]);
+    expect(screen.queryByText(/已更新到/)).toBeNull();
+    expect(screen.getByRole("button", { name: "重新检测" })).toBeVisible();
+
+    registeredVersion = "26.1215.5372.0";
+    fireEvent.click(screen.getByRole("button", { name: "重新检测" }));
+    expect(await screen.findByText("ChatGPT 已更新到 26.1215.5372.0")).toBeVisible();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "重新检测" })).toBeNull());
+    expect(startUpdate).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    expect(await screen.findByRole("heading", { name: "检查与维护" })).toBeVisible();
+    expect(screen.queryByRole("spinbutton", { name: "自动保留版本数量" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "全部保留" })).toBeNull();
+  });
+
+  test("official settings show desktop entries another install owns instead of offering to create them", async () => {
+    const setDesktopShortcut = vi.fn();
+    const bridge = makeBridge({
+      installed: true,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime("26.1215.4371.0"),
+      getVersionInventory: async () => ({
+        ...versionInventory,
+        defaultVersion: null,
+        versions: [],
+        takenEntries: ["startMenu", "desktop", "assistantDesktop", "uninstall"]
+      }),
+      setDesktopShortcut
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "设置" }));
+    expect(await screen.findByRole("heading", { name: "检查与维护" })).toBeVisible();
+    expect(await screen.findAllByText("另一套安装在用")).toHaveLength(2);
+    expect(screen.getByText("桌面上的 ChatGPT 快捷方式属于另一套中文助手，这里不会改动它")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "创建ChatGPT 桌面入口" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "创建中文助手桌面入口" })).toBeNull();
+    expect(setDesktopShortcut).not.toHaveBeenCalled();
+  });
+
+  test("portable settings keep the original shortcut actions", async () => {
+    const bridge = makeBridge({
+      installed: true,
+      getVersionInventory: async () => ({ ...versionInventory, takenEntries: ["desktop"] })
+    });
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "设置" }));
+    expect(await screen.findByRole("button", { name: "创建ChatGPT 桌面入口" })).toBeVisible();
+    expect(screen.queryByText("另一套安装在用")).toBeNull();
+  });
+
+  test("official update is not reported as done when the Store already updated in the background", async () => {
+    const confirmOfficialUpdate = vi.fn();
+    const bridge = makeBridge({
+      installed: true,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime("26.1215.5372.0"),
+      checkUpdateStatus: async () => officialUpdate("26.1215.4371.0", "26.1215.5372.0"),
+      confirmOfficialUpdate,
+      openOfficialStore: async () => ({
+        opened: false,
+        registeredVersion: "26.1215.5372.0",
+        message: "Windows 中已是 26.1215.5372.0，无需前往 Microsoft Store"
+      })
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "改用 Microsoft Store" }));
+    expect(await screen.findByText("Windows 中已是 26.1215.5372.0，无需前往 Microsoft Store")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "重新检测" })).toBeNull();
+    fireEvent.focus(window);
+    expect(confirmOfficialUpdate).not.toHaveBeenCalled();
+  });
+
+  test("official update reports a removed package instead of switching to portable", async () => {
+    let registered = true;
+    const startUpdate = vi.fn(async () => ({ accepted: true }));
+    const launchCodex = vi.fn(async () => launchedResult);
+    const bridge = makeBridge({
+      installed: true,
+      startUpdate,
+      launchCodex,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime(registered ? "26.1215.4371.0" : null),
+      checkUpdateStatus: async () => officialUpdate("26.1215.4371.0", "26.1215.5372.0"),
+      openOfficialStore: async () => ({
+        opened: true,
+        registeredVersion: "26.1215.4371.0",
+        message: "已打开 Microsoft Store。完成更新或安装后回到助手，会自动重新检测。"
+      }),
+      confirmOfficialUpdate: async () => ({
+        outcome: { kind: "missing" },
+        finished: false,
+        message: "Windows 中已找不到 ChatGPT，可在 Microsoft Store 重新安装"
+      })
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "改用 Microsoft Store" }));
+    expect(await screen.findByRole("button", { name: "重新检测" })).toBeVisible();
+
+    registered = false;
+    fireEvent.click(screen.getByRole("button", { name: "重新检测" }));
+    expect(await screen.findByText("Windows 中已找不到 ChatGPT，可在 Microsoft Store 重新安装")).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "未找到官方安装" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "下载官方安装包" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "改用 Microsoft Store" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^(启动|回到) ChatGPT$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "版本" })).toBeNull();
+    expect(startUpdate).not.toHaveBeenCalled();
+    expect(launchCodex).not.toHaveBeenCalled();
+  });
+
+  test("portable and legacy configs keep the portable workspace even with a registered package", async () => {
+    for (const runtime of [undefined, "portable" as const]) {
+      const openOfficialStore = vi.fn();
+      const getOfficialPackageStatus = vi.fn(async () => null);
+      const startOfficialPackage = vi.fn(async () => true);
+      const pickLocalMsix = vi.fn(async () => "D:\\IT\\chatgpt.msix");
+      const bridge = makeBridge({
+        installed: true,
+        openOfficialStore,
+        getOfficialPackageStatus,
+        startOfficialPackage,
+        pickLocalMsix,
+        getProxyLaunchStatus: async () => ({
+          ...officialProxyStatus("1.0.0"),
+          runtime,
+          codexExe: "C:\\Users\\tester\\AppData\\Local\\Codex\\versions\\1.2.0\\Codex.exe",
+          productName: "ChatGPT"
+        }),
+        // Even a misbehaving status that reports a package must not leak in.
+        getRuntimeStatus: async () => ({ ...officialRuntime("26.1215.4371.0"), runtime: "portable" })
+      });
+
+      const view = render(<App bridge={bridge} />);
+      expect(await screen.findByRole("button", { name: "版本" })).toBeVisible();
+      expect(await screen.findByText("发现 ChatGPT 新版本")).toBeVisible();
+      expect(screen.queryByText(/Microsoft Store/)).toBeNull();
+      expect(screen.queryByText(/官方安装/)).toBeNull();
+      expect(screen.queryByText(/Skydive/)).toBeNull();
+      expect(screen.queryByText("26.1215.4371.0")).toBeNull();
+      // The official local-package entry never shows up in portable mode.
+      expect(screen.queryByRole("button", { name: "使用本地安装包" })).toBeNull();
+      expect(screen.queryByText(/IT 已提供安装包/)).toBeNull();
+      expect(openOfficialStore).not.toHaveBeenCalled();
+      expect(getOfficialPackageStatus).not.toHaveBeenCalled();
+      expect(startOfficialPackage).not.toHaveBeenCalled();
+      expect(pickLocalMsix).not.toHaveBeenCalled();
+      view.unmount();
+    }
+  });
+
+  test("official first install downloads, verifies and waits for Windows without the Store", async () => {
+    let registered = false;
+    const openOfficialStore = vi.fn();
+    const backend = packageBackend(() => ({
+      kind: "handedOver",
+      method: "appInstaller",
+      baseline: null,
+      target: "26.1215.5372.0",
+      message: "请在 Windows 安装窗口中核对发布者和版本后确认。完成后回到这里，助手会读取 Windows 中的实际版本"
+    }));
+    const bridge = makeBridge({
+      installed: false,
+      openOfficialStore,
+      getRuntimeStatus: async () =>
+        registered ? officialRuntime("26.1215.5372.0") : { ...officialRuntime(null), runtime: null },
+      ...backend.overrides()
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "下一步" }));
+    fireEvent.click(await screen.findByRole("button", { name: "下载官方安装包" }));
+    await waitFor(() => expect(backend.sources).toEqual([{ kind: "download" }]));
+
+    backend.emit(packageEvent({ phase: "downloading", message: "正在从微软官方服务器下载", done: 100 * 1024 * 1024, total: 400 * 1024 * 1024 }));
+    expect(await screen.findByRole("progressbar", { name: "正在下载官方安装包" })).toHaveAttribute("aria-valuenow", "25");
+    expect(screen.getByText("100 MB / 400 MB")).toBeVisible();
+    expect(screen.getByRole("button", { name: "取消" })).toBeVisible();
+
+    // All bytes in: the step ends once they are on disk, not "still downloading".
+    backend.emit(packageEvent({ phase: "downloading", message: "正在从微软官方服务器下载", done: 400 * 1024 * 1024, total: 400 * 1024 * 1024 }));
+    expect(await screen.findByRole("progressbar", { name: "下载完成，正在写入磁盘" })).toHaveAttribute("aria-valuenow", "100");
+    // After the check passed the file is saved before it is offered.
+    backend.emit(packageEvent({ phase: "saving", message: "校验通过，正在保存到安装包文件夹" }));
+    expect(await screen.findByText("校验通过，正在保存安装包")).toBeVisible();
+    expect(screen.queryByText(/^已校验/)).toBeNull();
+
+    backend.emit(readyPackage("26.1215.5372.0", null));
+    expect(await screen.findByText("已校验 ChatGPT 26.1215.5372.0")).toBeVisible();
+    expect(screen.getByText(/微软签名 · OpenAI.Codex · x64 · 412 MB/)).toBeVisible();
+    // Downloaded and verified is not installed.
+    expect(screen.getByRole("button", { name: "完成设置" })).toBeDisabled();
+    expect(backend.installs).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "安装 ChatGPT" }));
+    await waitFor(() => expect(backend.installs).toEqual(["appInstaller"]));
+    expect(await screen.findByText(/请在 Windows 安装窗口中确认/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "完成设置" })).toBeDisabled();
+
+    // Back from the installer, but Windows has nothing registered yet.
+    fireEvent.focus(window);
+    expect(await screen.findByText(/安装还没有生效/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "完成设置" })).toBeDisabled();
+
+    registered = true;
+    backend.setStatus(null);
+    fireEvent.click(screen.getAllByRole("button", { name: "重新检测" })[0]);
+    expect(await screen.findByRole("heading", { name: "使用 Windows 中的 ChatGPT" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "完成设置" })).toBeEnabled();
+    expect(openOfficialStore).not.toHaveBeenCalled();
+  });
+
+  test("official update downloads from Microsoft and only reports success from the registration", async () => {
+    let registeredVersion = "26.1215.4371.0";
+    const confirmations: [string, string][] = [];
+    const startUpdate = vi.fn(async () => ({ accepted: true }));
+    const backend = packageBackend((method) => ({
+      kind: "handedOver",
+      method,
+      baseline: "26.1215.4371.0",
+      target: "26.1215.5372.0",
+      message: "请在 Windows 安装窗口中核对发布者和版本后确认。完成后回到这里，助手会读取 Windows 中的实际版本"
+    }));
+    const bridge = makeBridge({
+      installed: true,
+      startUpdate,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime(registeredVersion),
+      checkUpdateStatus: async () => officialUpdate("26.1215.4371.0", "26.1215.5372.0"),
+      confirmOfficialUpdate: async (baseline, target) => {
+        confirmations.push([baseline, target]);
+        return registeredVersion === target
+          ? { outcome: { kind: "updated", version: target }, finished: true, message: `已更新到 ${target}` }
+          : {
+              outcome: { kind: "pending", version: baseline },
+              finished: false,
+              message: `Windows 中仍是 ${baseline}，安装还没有生效：可能已取消、仍在进行或被策略阻止。完成后点“重新检测”。`
+            };
+      },
+      ...backend.overrides()
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "下载更新 26.1215.5372.0" }));
+    await waitFor(() => expect(backend.sources).toEqual([{ kind: "download" }]));
+    backend.emit(readyPackage("26.1215.5372.0", "26.1215.4371.0", { canElevate: true }));
+
+    // The administrator path is a fallback, offered after a first attempt.
+    expect(await screen.findByRole("button", { name: "更新到 26.1215.5372.0" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "以管理员身份安装" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "更新到 26.1215.5372.0" }));
+    await waitFor(() => expect(backend.installs).toEqual(["appInstaller"]));
+    expect(await screen.findByText(/请在 Windows 安装窗口中确认/)).toBeVisible();
+
+    // Cancelled in App Installer: the registration did not change.
+    fireEvent.focus(window);
+    expect(await screen.findByText(/Windows 中仍是 26.1215.4371.0，安装还没有生效/)).toBeVisible();
+    expect(confirmations).toContainEqual(["26.1215.4371.0", "26.1215.5372.0"]);
+    expect(screen.queryByText(/已更新到/)).toBeNull();
+    expect(screen.getByRole("button", { name: "以管理员身份安装" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "打开文件位置" })).toBeVisible();
+
+    registeredVersion = "26.1215.5372.0";
+    backend.setStatus(null);
+    fireEvent.click(screen.getByRole("button", { name: "重新检测" }));
+    expect(await screen.findByText("已更新到 26.1215.5372.0")).toBeVisible();
+    await waitFor(() => expect(screen.queryByText("已校验 ChatGPT 26.1215.5372.0")).toBeNull());
+    expect(startUpdate).not.toHaveBeenCalled();
+  });
+
+  test("official package download can be cancelled and failures keep the other ways open", async () => {
+    const backend = packageBackend(() => ({ kind: "rejected", message: "" }));
+    const pickLocalMsix = vi.fn(async () => "D:\\IT\\chatgpt.msix");
+    const bridge = makeBridge({
+      installed: true,
+      pickLocalMsix,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime("26.1215.4371.0"),
+      checkUpdateStatus: async () => officialUpdate("26.1215.4371.0", "26.1215.5372.0"),
+      ...backend.overrides()
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "下载更新 26.1215.5372.0" }));
+    backend.emit(packageEvent({ phase: "resolving", message: "正在向微软官方服务器查询安装包" }));
+    fireEvent.click(await screen.findByRole("button", { name: "取消" }));
+    await waitFor(() => expect(backend.cancel).toHaveBeenCalled());
+    backend.emit(packageEvent({ kind: "cancelled", message: "已取消，没有保留未完成的文件" }));
+    expect(await screen.findByText("已取消，没有保留未完成的文件")).toBeVisible();
+
+    // An IT-provided file goes through the same checks.
+    fireEvent.click(screen.getByRole("button", { name: "使用本地安装包" }));
+    await waitFor(() =>
+      expect(backend.sources).toEqual([{ kind: "download" }, { kind: "localFile", path: "D:\\IT\\chatgpt.msix" }])
+    );
+    backend.emit(
+      packageEvent({
+        kind: "failed",
+        message: "安装包的发布者是 CN=Contoso，不是微软商店中的官方发布者，已拒绝使用",
+        rejection: { kind: "wrongPublisher" }
+      })
+    );
+    expect(await screen.findByText(/不是微软商店中的官方发布者/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "下载更新 26.1215.5372.0" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "改用 Microsoft Store" })).toBeVisible();
+  });
+
+  test("blocked installs keep the verified file for IT and never claim success", async () => {
+    const confirmOfficialUpdate = vi.fn();
+    const backend = packageBackend(() => ({
+      kind: "blocked",
+      method: "appInstaller",
+      block: "policy",
+      message: "Windows 策略阻止了安装（0x80073D1E）。已校验的安装包仍保留，可交给 IT 安装"
+    }));
+    backend.setStatus(readyPackage("26.1215.5372.0", "26.1215.4371.0"));
+    const bridge = makeBridge({
+      installed: true,
+      confirmOfficialUpdate,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime("26.1215.4371.0"),
+      checkUpdateStatus: async () => officialUpdate("26.1215.4371.0", "26.1215.5372.0"),
+      ...backend.overrides()
+    });
+
+    render(<App bridge={bridge} />);
+    // A package verified in an earlier session is offered again, not downloaded again.
+    fireEvent.click(await screen.findByRole("button", { name: "更新到 26.1215.5372.0" }));
+    expect(await screen.findByText(/Windows 策略阻止了安装/)).toBeVisible();
+    expect(backend.sources).toEqual([]);
+    fireEvent.focus(window);
+    expect(confirmOfficialUpdate).not.toHaveBeenCalled();
+    expect(screen.queryByText(/已更新到/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "打开文件位置" }));
+    await waitFor(() => expect(backend.openFolder).toHaveBeenCalled());
+  });
+
+  test("without App Installer the administrator path is offered, and without both only IT", async () => {
+    let registeredVersion = "26.1215.4371.0";
+    const backend = packageBackend((method) => {
+      registeredVersion = "26.1215.5372.0";
+      return { kind: "handedOver", method, baseline: "26.1215.4371.0", target: "26.1215.5372.0", message: "Windows 已处理安装，正在读取实际版本" };
+    });
+    backend.setStatus(readyPackage("26.1215.5372.0", "26.1215.4371.0", { appInstaller: false, canElevate: true }));
+    const bridge = makeBridge({
+      installed: true,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime(registeredVersion),
+      checkUpdateStatus: async () => officialUpdate("26.1215.4371.0", "26.1215.5372.0"),
+      confirmOfficialUpdate: async (_baseline, target) =>
+        registeredVersion === target
+          ? { outcome: { kind: "updated", version: target }, finished: true, message: `已更新到 ${target}` }
+          : { outcome: { kind: "pending", version: registeredVersion }, finished: false, message: "仍未生效" },
+      ...backend.overrides()
+    });
+
+    const view = render(<App bridge={bridge} />);
+    expect(await screen.findByRole("button", { name: "以管理员身份安装" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "更新到 26.1215.5372.0" })).toBeNull();
+    backend.setStatus(null);
+    fireEvent.click(screen.getByRole("button", { name: "以管理员身份安装" }));
+    await waitFor(() => expect(backend.installs).toEqual(["elevated"]));
+    // Checked against the registration right after the administrator run.
+    expect(await screen.findByText("已更新到 26.1215.5372.0")).toBeVisible();
+    view.unmount();
+
+    const itOnly = packageBackend(() => ({ kind: "rejected", message: "" }));
+    itOnly.setStatus(readyPackage("26.1215.5372.0", "26.1215.4371.0", { appInstaller: false, canElevate: false }));
+    render(
+      <App
+        bridge={makeBridge({
+          installed: true,
+          getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+          getRuntimeStatus: async () => officialRuntime("26.1215.4371.0"),
+          checkUpdateStatus: async () => officialUpdate("26.1215.4371.0", "26.1215.5372.0"),
+          ...itOnly.overrides()
+        })}
+      />
+    );
+    expect(await screen.findByText(/这台电脑无法直接安装/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "以管理员身份安装" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^更新到/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "打开文件位置" })).toBeVisible();
+  });
+
+  test("a background Store update while downloading is reported without installing", async () => {
+    const backend = packageBackend(() => ({ kind: "rejected", message: "" }));
+    const bridge = makeBridge({
+      installed: true,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime("26.1215.4371.0"),
+      checkUpdateStatus: async () => officialUpdate("26.1215.4371.0", "26.1215.5372.0"),
+      ...backend.overrides()
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "下载更新 26.1215.5372.0" }));
+    backend.emit(
+      packageEvent({
+        kind: "notNeeded",
+        message: "Windows 中已是 26.1215.5372.0（可能已由 Microsoft Store 在后台更新），无需安装",
+        registeredVersion: "26.1215.5372.0"
+      })
+    );
+    expect(await screen.findByText(/无需安装/)).toBeVisible();
+    expect(backend.installs).toEqual([]);
+  });
+  test("an installed official app takes an IT package without any update check succeeding", async () => {
+    const offline = async () => {
+      throw new Error("无法连接微软服务器");
+    };
+    const sameVersion = async () => ({
+      ...updateStatus,
+      kind: "upToDate" as const,
+      title: "ChatGPT 已是最新",
+      message: "当前版本 26.1215.4371.0",
+      currentVersion: "26.1215.4371.0",
+      latestVersion: "26.1215.4371.0",
+      actions: []
+    });
+    const deferred = async () => ({
+      ...officialUpdate("26.1215.4371.0", "26.1215.5372.0"),
+      kind: "skipped" as const,
+      title: "已暂缓 ChatGPT 26.1215.5372.0",
+      actions: []
+    });
+    for (const [label, checkUpdateStatus] of [
+      ["offline", offline],
+      ["same version", sameVersion],
+      ["deferred", deferred]
+    ] as const) {
+      const backend = packageBackend(() => ({ kind: "rejected", message: "" }));
+      const pickLocalMsix = vi.fn(async () => "D:\\IT\\OpenAI.Codex.msix");
+      const openOfficialStore = vi.fn();
+      const bridge = makeBridge({
+        installed: true,
+        pickLocalMsix,
+        openOfficialStore,
+        getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+        getRuntimeStatus: async () => officialRuntime("26.1215.4371.0"),
+        checkUpdateStatus,
+        ...backend.overrides()
+      });
+
+      const view = render(<App bridge={bridge} />);
+      const pick = await screen.findByRole("button", { name: "使用本地安装包" });
+      // Quiet by default: no download, no Store, no package card.
+      expect(screen.queryByRole("button", { name: /^下载更新/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: "改用 Microsoft Store" })).toBeNull();
+      fireEvent.click(pick);
+      await waitFor(() =>
+        expect(backend.sources, label).toEqual([{ kind: "localFile", path: "D:\\IT\\OpenAI.Codex.msix" }])
+      );
+      backend.emit(packageEvent({ phase: "verifying", message: "正在校验产品、发布者、架构、版本和微软签名" }));
+      expect(await screen.findByText("正在校验签名和安装包内容")).toBeVisible();
+      backend.emit(readyPackage("26.1215.5372.0", "26.1215.4371.0"));
+      expect(await screen.findByRole("button", { name: "更新到 26.1215.5372.0" })).toBeVisible();
+      expect(backend.installs).toEqual([]);
+      expect(openOfficialStore).not.toHaveBeenCalled();
+      view.unmount();
+    }
+  });
+
+  test("a local package is installed and confirmed from the registration while the update check is offline", async () => {
+    let registeredVersion = "26.1215.4371.0";
+    const forgetInstalledOfficialPackages = vi.fn(async () => {});
+    const backend = packageBackend((method) => ({
+      kind: "handedOver",
+      method,
+      baseline: "26.1215.4371.0",
+      target: "26.1215.5372.0",
+      message: "请在 Windows 安装窗口中核对发布者和版本后确认。"
+    }));
+    const bridge = makeBridge({
+      installed: true,
+      pickLocalMsix: async () => "D:\\IT\\OpenAI.Codex.msix",
+      forgetInstalledOfficialPackages,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime(registeredVersion),
+      checkUpdateStatus: async () => {
+        throw new Error("无法连接微软服务器");
+      },
+      confirmOfficialUpdate: async (baseline, target) =>
+        registeredVersion === target
+          ? { outcome: { kind: "updated", version: target }, finished: true, message: `已更新到 ${target}` }
+          : { outcome: { kind: "pending", version: baseline }, finished: false, message: `Windows 中仍是 ${baseline}，安装还没有生效` },
+      ...backend.overrides()
+    });
+
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "使用本地安装包" }));
+    await waitFor(() => expect(backend.sources).toHaveLength(1));
+    backend.emit(readyPackage("26.1215.5372.0", "26.1215.4371.0"));
+    fireEvent.click(await screen.findByRole("button", { name: "更新到 26.1215.5372.0" }));
+    await waitFor(() => expect(backend.installs).toEqual(["appInstaller"]));
+    expect(await screen.findByText(/请在 Windows 安装窗口中确认/)).toBeVisible();
+    // No second pick while Windows has the file.
+    expect(screen.queryByRole("button", { name: "使用本地安装包" })).toBeNull();
+
+    fireEvent.focus(window);
+    expect(await screen.findByText("Windows 中仍是 26.1215.4371.0，安装还没有生效")).toBeVisible();
+    expect(screen.queryByText(/已更新到/)).toBeNull();
+    expect(forgetInstalledOfficialPackages).not.toHaveBeenCalled();
+
+    registeredVersion = "26.1215.5372.0";
+    backend.setStatus(null);
+    fireEvent.click(screen.getByRole("button", { name: "重新检测" }));
+    expect(await screen.findByText("已更新到 26.1215.5372.0")).toBeVisible();
+    await waitFor(() => expect(forgetInstalledOfficialPackages).toHaveBeenCalledOnce());
+    // Back to the quiet entry once the package is done.
+    expect(await screen.findByRole("button", { name: "使用本地安装包" })).toBeVisible();
+    expect(screen.queryByText("已校验 ChatGPT 26.1215.5372.0")).toBeNull();
+  });
+
+  test("local package picking reports closed dialogs, failures, same versions and cancellation honestly", async () => {
+    let answer: () => Promise<string | null> = async () => null;
+    const pickLocalMsix = vi.fn(() => answer());
+    const backend = packageBackend(() => ({ kind: "rejected", message: "" }));
+    const bridge = makeBridge({
+      installed: true,
+      pickLocalMsix,
+      getProxyLaunchStatus: async () => officialProxyStatus("26.1215.4371.0"),
+      getRuntimeStatus: async () => officialRuntime("26.1215.4371.0"),
+      checkUpdateStatus: async () => {
+        throw new Error("无法连接微软服务器");
+      },
+      ...backend.overrides()
+    });
+
+    render(<App bridge={bridge} />);
+    // Closing the dialog without a file changes nothing.
+    fireEvent.click(await screen.findByRole("button", { name: "使用本地安装包" }));
+    await waitFor(() => expect(pickLocalMsix).toHaveBeenCalledTimes(1));
+    expect(backend.sources).toEqual([]);
+
+    // While the dialog is open a second click cannot open another one.
+    let release: (path: string | null) => void = () => {};
+    answer = () => new Promise((resolve) => (release = resolve));
+    fireEvent.click(screen.getByRole("button", { name: "使用本地安装包" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "使用本地安装包" })).toBeDisabled());
+    fireEvent.click(screen.getByRole("button", { name: "使用本地安装包" }));
+    expect(pickLocalMsix).toHaveBeenCalledTimes(2);
+    act(() => release(null));
+    await waitFor(() => expect(screen.getByRole("button", { name: "使用本地安装包" })).toBeEnabled());
+
+    // The dialog itself failed: say so and keep the way to try again.
+    answer = async () => {
+      throw new Error("文件选择窗口被策略禁用");
+    };
+    fireEvent.click(screen.getByRole("button", { name: "使用本地安装包" }));
+    expect(await screen.findByText("文件选择窗口被策略禁用")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^下载更新/ })).toBeNull();
+
+    // The same version as installed is refused by the backend, not offered.
+    answer = async () => "D:\\IT\\OpenAI.Codex_26.1215.4371.0.msix";
+    fireEvent.click(screen.getByRole("button", { name: "使用本地安装包" }));
+    await waitFor(() => expect(backend.sources).toHaveLength(1));
+    expect(screen.queryByText("文件选择窗口被策略禁用")).toBeNull();
+    backend.emit(
+      packageEvent({
+        kind: "failed",
+        message: "安装包版本 26.1215.4371.0 不高于 Windows 中已安装的 26.1215.4371.0，不会用它替换现有安装",
+        rejection: { kind: "notNewer" }
+      })
+    );
+    expect(await screen.findByText(/不会用它替换现有安装/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^更新到/ })).toBeNull();
+
+    // Cancel during Windows' signature check: "cancelling" until the job says so.
+    answer = async () => "D:\\IT\\OpenAI.Codex.msix";
+    fireEvent.click(screen.getByRole("button", { name: "使用本地安装包" }));
+    await waitFor(() => expect(backend.sources).toHaveLength(2));
+    backend.emit(packageEvent({ phase: "verifying", message: "正在校验产品、发布者、架构、版本和微软签名" }));
+    fireEvent.click(await screen.findByRole("button", { name: "取消" }));
+    await waitFor(() => expect(backend.cancel).toHaveBeenCalledOnce());
+    expect(await screen.findByRole("button", { name: "正在取消…" })).toBeDisabled();
+    expect(screen.getByText(/正在等待 Windows 完成当前校验/)).toBeVisible();
+    expect(screen.queryByText(/已取消/)).toBeNull();
+    backend.emit(packageEvent({ kind: "cancelled", message: "已取消，没有保留未完成的文件" }));
+    expect(await screen.findByText("已取消，没有保留未完成的文件")).toBeVisible();
+    // Right after cancelling the local file can be picked again.
+    expect(screen.getByRole("button", { name: "使用本地安装包" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "改用 Microsoft Store" })).toBeNull();
+
+    // Cancel while the checked file is saved: the save finishes, then stops.
+    fireEvent.click(screen.getByRole("button", { name: "使用本地安装包" }));
+    await waitFor(() => expect(backend.sources).toHaveLength(3));
+    backend.emit(packageEvent({ phase: "saving", message: "校验通过，正在保存到安装包文件夹" }));
+    fireEvent.click(await screen.findByRole("button", { name: "取消" }));
+    await waitFor(() => expect(backend.cancel).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("正在等待保存完成，结束后停止并删除这次保存的文件。")).toBeVisible();
+    backend.emit(packageEvent({ kind: "cancelled", message: "已取消，没有保留未完成的文件" }));
+    expect(await screen.findByText("已取消，没有保留未完成的文件")).toBeVisible();
+  });
 });
+
+function officialRuntime(version: string | null): RuntimeStatus {
+  return {
+    runtime: "official",
+    official: version
+      ? { productName: "ChatGPT", version, running: false, hasSkydive: true }
+      : null,
+    officialError: null,
+    runningVersions: []
+  };
+}
+
+function officialProxyStatus(version: string): ProxyLaunchStatus {
+  return {
+    runtime: "official",
+    managedInstall: true,
+    currentVersion: version,
+    knownLatest: null,
+    canLaunch: true,
+    codexExe: null,
+    productName: "ChatGPT",
+    runningVersions: [],
+    message: "可以启动 ChatGPT"
+  };
+}
+
+function officialUpdate(current: string, latest: string) {
+  return {
+    ...updateStatus,
+    title: "发现 ChatGPT 新版本",
+    message: `当前版本 ${current}，Microsoft Store 可更新到 ${latest}`,
+    currentVersion: current,
+    latestVersion: latest
+  };
+}
+
+function packageEvent(overrides: Partial<OfficialPackageEvent>): OfficialPackageEvent {
+  return {
+    kind: "working",
+    phase: null,
+    message: "",
+    done: null,
+    total: null,
+    package: null,
+    registeredVersion: null,
+    appInstaller: true,
+    canElevate: false,
+    rejection: null,
+    ...overrides
+  };
+}
+
+function readyPackage(
+  version: string,
+  registeredVersion: string | null,
+  overrides: Partial<OfficialPackageEvent> = {}
+): OfficialPackageEvent {
+  return packageEvent({
+    kind: "ready",
+    message: `已下载并校验 ${version}`,
+    registeredVersion,
+    package: {
+      version,
+      architecture: "x64",
+      size: 412 * 1024 * 1024,
+      signer: "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B",
+      sha256: "a".repeat(64),
+      path: `C:\\Users\\tester\\AppData\\Local\\Programs\\CodexWindowsCN\\official-packages\\OpenAI.Codex_${version}_x64__2p2nqsd0c76g0.msix`,
+      fileName: `OpenAI.Codex_${version}_x64__2p2nqsd0c76g0.msix`,
+      folder: "C:\\Users\\tester\\AppData\\Local\\Programs\\CodexWindowsCN\\official-packages",
+      revocationChecked: true
+    },
+    ...overrides
+  });
+}
+
+/** Fake backend for the official package: records calls, emits events. */
+function packageBackend(install: (method: OfficialInstallMethod) => OfficialInstallResult) {
+  let emit: ((event: OfficialPackageEvent) => void) | null = null;
+  const sources: OfficialPackageSource[] = [];
+  const installs: OfficialInstallMethod[] = [];
+  let status: OfficialPackageEvent | null = null;
+  return {
+    sources,
+    installs,
+    cancel: vi.fn(async () => true),
+    openFolder: vi.fn(async () => {}),
+    emit: (event: OfficialPackageEvent) => {
+      status = event;
+      act(() => emit?.(event));
+    },
+    setStatus: (event: OfficialPackageEvent | null) => {
+      status = event;
+    },
+    overrides(): Partial<AppBridge> {
+      return {
+        onOfficialPackageEvent: (handler) => {
+          emit = handler;
+          return () => {
+            emit = null;
+          };
+        },
+        getOfficialPackageStatus: async () => status,
+        startOfficialPackage: async (source) => {
+          sources.push(source);
+          return true;
+        },
+        cancelOfficialPackage: this.cancel,
+        openOfficialPackageFolder: this.openFolder,
+        installOfficialPackage: async (method) => {
+          installs.push(method);
+          return install(method);
+        }
+      };
+    }
+  };
+}
+
+async function choosePortableInstall() {
+  fireEvent.click(await screen.findByRole("button", { name: /^便携版/ }));
+  fireEvent.click(screen.getByRole("button", { name: "下一步" }));
+}
 
 function makeBridge(
   overrides: Partial<AppBridge> & { installed: boolean }
@@ -2036,6 +3395,24 @@ function makeBridge(
     getAppStatus: async () => appStatus,
     getInstallerDefaults: async () => installerDefaults,
     startInstall: async () => ({ accepted: true, cancellable: true }),
+    startOfficialSetup: async () => ({ accepted: true, cancellable: false }),
+    checkOfficialRoot: async (root) => ({ root, isDefault: root === installerDefaults.officialRoot, existing: false }),
+    pickOfficialRoot: async () => null,
+    getOfficialSetupConflicts: async () => [],
+    pickLocalMsix: async () => null,
+    openOfficialStore: async () => ({ opened: true, registeredVersion: null, message: "已打开 Microsoft Store。" }),
+    confirmOfficialUpdate: async (baselineVersion) => ({
+      outcome: { kind: "pending", version: baselineVersion },
+      finished: false,
+      message: `当前仍是 ${baselineVersion}`
+    }),
+    startOfficialPackage: async () => true,
+    getOfficialPackageStatus: async () => null,
+    forgetInstalledOfficialPackages: async () => {},
+    cancelOfficialPackage: async () => true,
+    installOfficialPackage: async () => ({ kind: "rejected", message: "没有已校验的安装包" }),
+    openOfficialPackageFolder: async () => {},
+    onOfficialPackageEvent: () => () => {},
     cancelInstall: async () => ({ accepted: true, cancellable: true }),
     getInstallStatus: async () => null,
     onInstallEvent: () => () => {},
@@ -2065,6 +3442,7 @@ function makeBridge(
     launchInstalledCodex: async () => launchedResult,
     getVersionInventory: async () => versionInventory,
     getRunningVersions: async () => [],
+    getRuntimeStatus: async () => ({ runtime: null, official: null, officialError: null, runningVersions: [] }),
     openProjectRepository: async () => {},
     deleteInstalledVersion: async (version) => ({
       applied: true,

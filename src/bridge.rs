@@ -1,10 +1,10 @@
-use crate::config::{Config, InstallMode, UpdatePolicy};
+use crate::config::{AppRuntime, Config, InstallMode, UpdatePolicy};
 use crate::installer::{self, InstallMsg, InstallOptions};
 use crate::launcher_update::LauncherUpdateMsg;
 use crate::proxy;
 use crate::safety;
 use crate::store::Fetcher;
-use crate::uninstall::UninstallMsg;
+use crate::uninstall::{LauncherRemoval, UninstallMsg, UninstallSummary};
 use crate::updater::{self, LauncherDecision, UpdateDecision};
 use crate::versions::{self, AppKind};
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,9 @@ pub enum MainPath {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallerDefaults {
+    /// Default folder for the assistant when the user picks the official
+    /// runtime; the wizard may change it.
+    pub official_root: String,
     pub recommended_mode: BridgeInstallMode,
     pub recommended_fetcher: BridgeFetcher,
     pub modes: Vec<InstallModeDefaults>,
@@ -101,6 +104,10 @@ pub struct InstallEvent {
     pub progress: Option<f32>,
     pub version: Option<String>,
     pub message: Option<String>,
+    /// App actually installed in the target folder (finished portable
+    /// installs only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -116,6 +123,9 @@ pub enum InstallEventKind {
 #[serde(rename_all = "camelCase")]
 pub struct ProxyLaunchStatus {
     pub managed_install: bool,
+    /// The saved installation method. The UI routes on this, never on what
+    /// happens to be installed on the machine.
+    pub runtime: Option<AppRuntime>,
     pub current_version: Option<String>,
     pub known_latest: Option<String>,
     pub can_launch: bool,
@@ -136,11 +146,63 @@ pub struct ProxyLaunchResult {
     pub message: String,
 }
 
+pub use crate::proxy::LaunchRequest;
+
+/// Wizard options for the official runtime: the assistant folder and its
+/// entry points. There is no download source or version retention.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LaunchRequest {
-    pub version: Option<String>,
-    pub switch_running: bool,
+pub struct OfficialSetupRequest {
+    /// Folder chosen in the wizard, checked again by the backend. Required
+    /// by the installer; an installed assistant uses its own folder.
+    #[serde(default)]
+    pub root: Option<String>,
+    pub create_shortcut: bool,
+    pub create_desktop_shortcut: bool,
+    #[serde(default)]
+    pub create_assistant_desktop_shortcut: bool,
+    pub register_uninstall: bool,
+}
+
+/// A folder typed or picked in the official wizard, as the backend will use
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialRootChoice {
+    pub root: String,
+    pub is_default: bool,
+    /// Already holds an official setup of the assistant; its settings stay.
+    pub existing: bool,
+}
+
+pub fn official_setup_options(
+    root: PathBuf,
+    request: &OfficialSetupRequest,
+) -> installer::OfficialSetupOptions {
+    installer::OfficialSetupOptions {
+        root,
+        create_shortcut: request.create_shortcut,
+        create_desktop_shortcut: request.create_desktop_shortcut,
+        create_assistant_desktop_shortcut: request.create_assistant_desktop_shortcut,
+        register_uninstall: request.register_uninstall,
+    }
+}
+
+pub const OFFICIAL_NOT_REGISTERED: &str =
+    "未检测到 Windows 中的官方安装。请先在助手中下载安装（或交给 IT 安装），完成后回到助手点“重新检测”。";
+
+/// `message` carries entry points that were kept for another installation or
+/// could not be created, so nothing unfinished is shown as created.
+pub fn official_setup_done_event(report: installer::OfficialSetupReport) -> InstallEvent {
+    InstallEvent {
+        kind: InstallEventKind::Done,
+        title: "设置完成".into(),
+        detail: format!("已使用 Windows 中的官方安装 {}", report.version),
+        progress: Some(1.0),
+        message: report.note(),
+        version: Some(report.version),
+        product_name: None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -178,6 +240,11 @@ pub struct VersionInventory {
     pub use_current_junction: bool,
     pub desktop_shortcut_exists: bool,
     pub assistant_desktop_shortcut_exists: bool,
+    /// Official installs only: entry points that belong to another
+    /// installation (for example an existing portable assistant's
+    /// `ChatGPT.lnk`). Settings shows them as such instead of offering to
+    /// create something that would be refused.
+    pub taken_entries: Vec<crate::installer::OfficialEntry>,
     pub versions: Vec<InstalledVersionStatus>,
 }
 
@@ -450,7 +517,7 @@ pub fn update_status_from_decision(decision: UpdateDecision) -> UpdateStatus {
         UpdateDecision::Skipped { reason } => UpdateStatus {
             kind: UpdateStatusKind::Skipped,
             title: "暂不检查更新".into(),
-            message: reason,
+            message: skip_message(&reason, "便携版"),
             current_version: None,
             latest_version: None,
             product_name: None,
@@ -465,6 +532,102 @@ pub fn update_status_from_decision(decision: UpdateDecision) -> UpdateStatus {
             product_name: None,
             actions: Vec::new(),
         },
+    }
+}
+
+pub fn official_missing_update_status() -> UpdateStatus {
+    UpdateStatus {
+        kind: UpdateStatusKind::Error,
+        title: "未找到官方安装".into(),
+        message: proxy::OFFICIAL_MISSING.into(),
+        current_version: None,
+        latest_version: None,
+        product_name: None,
+        actions: Vec::new(),
+    }
+}
+
+/// Same reminders as portable updates, worded for the official package.
+pub fn official_update_status_from_decision(decision: UpdateDecision) -> UpdateStatus {
+    let mut status = match decision {
+        UpdateDecision::Skipped { reason } => UpdateStatus {
+            kind: UpdateStatusKind::Skipped,
+            title: "暂不检查更新".into(),
+            message: skip_message(&reason, "应用"),
+            current_version: None,
+            latest_version: None,
+            product_name: None,
+            actions: Vec::new(),
+        },
+        other => update_status_from_decision(other),
+    };
+    if status.kind == UpdateStatusKind::Available {
+        if let (Some(current), Some(latest)) = (&status.current_version, &status.latest_version) {
+            status.message = format!("当前版本 {current}，微软官方已发布 {latest}");
+        }
+    }
+    // A failed lookup on Microsoft's servers is already worded in Chinese by
+    // `updater::decision_from_lookup`; it is shown as is, not described again.
+    status
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialStoreResult {
+    pub opened: bool,
+    /// Registration when the Store was opened; the baseline for confirming.
+    pub registered_version: Option<String>,
+    pub message: String,
+}
+
+impl OfficialStoreResult {
+    pub fn opened(registered_version: Option<String>) -> Self {
+        Self {
+            opened: true,
+            registered_version,
+            message: "已打开 Microsoft Store。完成更新或安装后回到助手，会自动重新检测。".into(),
+        }
+    }
+
+    pub fn already_current(version: &str) -> Self {
+        Self {
+            opened: false,
+            registered_version: Some(version.into()),
+            message: format!("Windows 中已是 {version}，无需前往 Microsoft Store"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialUpdateResult {
+    pub outcome: updater::OfficialUpdateOutcome,
+    /// Whether the update reached the target and the reminder can close.
+    pub finished: bool,
+    pub message: String,
+}
+
+pub fn official_update_result(outcome: updater::OfficialUpdateOutcome) -> OfficialUpdateResult {
+    use updater::OfficialUpdateOutcome as O;
+    let (finished, message) = match &outcome {
+        O::Updated { version } => (true, format!("已更新到 {version}")),
+        O::AlreadyCurrent { version } => (true, format!("Windows 中已是 {version}")),
+        O::Partial { version, latest } => (
+            false,
+            format!("已更新到 {version}，微软官方还有 {latest}"),
+        ),
+        O::Pending { version } => (
+            false,
+            format!(
+                "Windows 中仍是 {version}，安装还没有生效：可能已取消、仍在进行或被策略阻止。完成后点“重新检测”。"
+            ),
+        ),
+        O::Missing => (false, proxy::OFFICIAL_MISSING.into()),
+    };
+    OfficialUpdateResult {
+        outcome,
+        finished,
+        message,
     }
 }
 
@@ -491,19 +654,19 @@ pub fn launcher_update_status_from_decision(decision: LauncherDecision) -> Launc
                 LauncherUpdateAction::Never,
             ],
         },
-        LauncherDecision::UpToDate { version } => LauncherUpdateStatus {
+        LauncherDecision::UpToDate { current, latest } => LauncherUpdateStatus {
             kind: LauncherUpdateStatusKind::UpToDate,
             title: "启动器已是最新".into(),
-            message: format!("当前启动器版本 {version}"),
-            current_version: Some(version.clone()),
-            latest_version: Some(version),
+            message: format!("当前启动器版本 {current}"),
+            current_version: Some(current),
+            latest_version: Some(latest),
             release_url: None,
             actions: Vec::new(),
         },
         LauncherDecision::Skipped { reason } => LauncherUpdateStatus {
             kind: LauncherUpdateStatusKind::Skipped,
             title: "暂不检查启动器更新".into(),
-            message: launcher_skip_message(&reason),
+            message: skip_message(&reason, "启动器"),
             current_version: None,
             latest_version: None,
             release_url: None,
@@ -521,18 +684,51 @@ pub fn launcher_update_status_from_decision(decision: LauncherDecision) -> Launc
     }
 }
 
-pub fn uninstall_confirmation(root: &Path) -> UninstallConfirmation {
+/// `uninstall_entry` is who the Windows uninstall entry belongs to; only an
+/// entry pointing at this folder is listed for deletion.
+pub fn uninstall_confirmation(
+    root: &Path,
+    runtime: AppRuntime,
+    uninstall_entry: &crate::registry::EntryOwner,
+) -> UninstallConfirmation {
+    let (mut delete_items, mut preserve_items): (Vec<String>, Vec<String>) = match runtime {
+        AppRuntime::Portable => (
+            vec![
+                "已安装的桌面应用版本".into(),
+                "下载缓存".into(),
+                "启动器配置".into(),
+                "开始菜单和桌面快捷方式".into(),
+            ],
+            vec!["Codex/ChatGPT 登录数据".into(), "日志和诊断信息".into()],
+        ),
+        AppRuntime::Official => (
+            vec![
+                "中文助手程序和配置".into(),
+                "助手保存的官方安装包和校验记录".into(),
+                "中文助手创建的开始菜单和桌面快捷方式".into(),
+            ],
+            vec![
+                "Windows 中的官方应用（可在 Windows 设置中单独卸载）".into(),
+                "Codex/ChatGPT 登录数据".into(),
+                "日志和诊断信息".into(),
+            ],
+        ),
+    };
+    match uninstall_entry {
+        crate::registry::EntryOwner::This => delete_items.push(match runtime {
+            AppRuntime::Portable => "Windows 卸载入口".into(),
+            AppRuntime::Official => "中文助手的 Windows 卸载入口".into(),
+        }),
+        crate::registry::EntryOwner::Other(_) => {
+            preserve_items.insert(0, "另一套安装的 Windows 卸载入口".into())
+        }
+        crate::registry::EntryOwner::Missing => {}
+    }
     UninstallConfirmation {
         title: "确认卸载 Codex Windows 中文助手".into(),
         root: root.to_string_lossy().into_owned(),
-        delete_items: vec![
-            "已安装的桌面应用版本".into(),
-            "下载缓存".into(),
-            "启动器配置".into(),
-            "开始菜单和桌面快捷方式".into(),
-            "Windows 卸载入口".into(),
-        ],
-        preserve_items: vec!["Codex/ChatGPT 登录数据".into(), "日志和诊断信息".into()],
+        delete_items,
+        preserve_items,
     }
 }
 
@@ -548,6 +744,99 @@ pub fn uninstall_status_for_root(root: &Path) -> UninstallStatus {
             title: "无法卸载".into(),
             message: format!("拒绝卸载：{cause}"),
         },
+    }
+}
+
+/// Turn the worker's final summary into the result screen. Only a fully
+/// removed install is reported as complete; a launcher that is removed after
+/// the window closes is announced as such, and anything left behind is an
+/// error listing the paths to delete by hand.
+fn uninstall_done_event(summary: UninstallSummary) -> UninstallEvent {
+    let show_message = !summary.is_complete() || summary.folder_kept;
+    let log_line =
+        (!summary.log_path.is_empty()).then(|| format!("卸载日志：{}", summary.log_path));
+    let folder = summary.folder.display().to_string();
+    let kept_note = summary
+        .folder_kept
+        .then(|| format!("文件夹 {folder} 中还有其他文件，已保留。"));
+    // The hand-off copy this uninstall started. Windows cannot remove it
+    // after it finishes, so it is named as a file to delete by hand.
+    let copy_note = summary.cleanup_copy.as_ref().map(|copy| {
+        format!(
+            "删除助手程序要借助一个临时副本，它完成后仍会留在：\n{}\n请在关闭此窗口半分钟后手动删除这个文件。",
+            copy.display()
+        )
+    });
+    let (kind, title, lead) = if !summary.leftovers.is_empty() {
+        let paths: Vec<_> = summary
+            .leftovers
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        (
+            UninstallEventKind::Error,
+            "卸载未完全完成",
+            Some(format!(
+                "以下文件未能删除，请关闭中文助手后手动删除（文件夹为空时可一并删除）：\n{}",
+                paths.join("\n")
+            )),
+        )
+    } else {
+        match summary.launcher {
+            LauncherRemoval::Removed => (UninstallEventKind::Done, "卸载完成", None),
+            // Handed off only: the exe still exists, so this is pending.
+            LauncherRemoval::AfterExit => {
+                let launcher = if summary.launcher_path.as_os_str().is_empty() {
+                    summary.folder.join("codex-launcher.exe")
+                } else {
+                    summary.launcher_path.clone()
+                };
+                let launcher = launcher.display();
+                let note = if summary.folder_kept {
+                    format!(
+                        "助手程序仍在运行，暂未删除：\n{launcher}\n关闭此窗口后会尝试删除这个文件。如果关闭后它仍在，请手动删除它。"
+                    )
+                } else {
+                    format!(
+                        "助手程序仍在运行，暂未删除：\n{launcher}\n关闭此窗口后会尝试删除这个文件；文件夹 {folder} 届时为空才会删除。如果关闭后它们仍在，请手动删除该文件，文件夹为空时可一并删除。"
+                    )
+                };
+                (
+                    UninstallEventKind::Done,
+                    "已卸载，助手程序尚未删除",
+                    Some(note),
+                )
+            }
+            LauncherRemoval::AfterReboot => (
+                UninstallEventKind::Done,
+                "已卸载，重启后删除助手程序",
+                Some(if summary.folder_kept {
+                    format!(
+                        "助手程序已改名为：\n{}\n它会在 Windows 重启后删除。",
+                        summary.launcher_path.display()
+                    )
+                } else {
+                    format!(
+                        "助手程序已改名为：\n{}\n它会在 Windows 重启后删除；之后文件夹 {folder} 若为空，可以手动删除。",
+                        summary.launcher_path.display()
+                    )
+                }),
+            ),
+            // `from_report` lists a left-behind launcher as a leftover.
+            LauncherRemoval::LeftBehind => (UninstallEventKind::Error, "卸载未完全完成", None),
+        }
+    };
+    let message: Vec<String> = [lead, kept_note, copy_note, log_line.clone()]
+        .into_iter()
+        .flatten()
+        .collect();
+    UninstallEvent {
+        kind,
+        title: title.into(),
+        detail: log_line.unwrap_or_else(|| title.to_string()),
+        progress: Some(1.0),
+        log_path: (!summary.log_path.is_empty()).then_some(summary.log_path),
+        message: show_message.then(|| message.join("\n")),
     }
 }
 
@@ -569,22 +858,7 @@ pub fn uninstall_event_from_msg(msg: UninstallMsg) -> UninstallEvent {
             log_path: None,
             message: None,
         },
-        UninstallMsg::Done { log_path } => UninstallEvent {
-            kind: UninstallEventKind::Done,
-            title: "卸载完成".into(),
-            detail: if log_path.is_empty() {
-                "卸载已完成".into()
-            } else {
-                format!("卸载日志：{log_path}")
-            },
-            progress: Some(1.0),
-            log_path: if log_path.is_empty() {
-                None
-            } else {
-                Some(log_path)
-            },
-            message: None,
-        },
+        UninstallMsg::Done(summary) => uninstall_done_event(summary),
         UninstallMsg::Error(message) => UninstallEvent {
             kind: UninstallEventKind::Error,
             title: "卸载失败".into(),
@@ -637,7 +911,7 @@ pub fn update_event_from_msg(msg: InstallMsg) -> UpdateEvent {
         InstallMsg::Done { version } => UpdateEvent {
             kind: UpdateEventKind::Done,
             title: "更新完成".into(),
-            detail: format!("已更新官方桌面应用到 {version}"),
+            detail: format!("已更新便携版到 {version}"),
             progress: Some(1.0),
             version: Some(version),
             message: None,
@@ -697,11 +971,27 @@ pub fn launcher_update_event_from_msg(msg: LauncherUpdateMsg) -> LauncherUpdateE
 }
 
 pub fn proxy_launch_status(root: &Path, cfg: &Config) -> ProxyLaunchStatus {
+    if cfg.runtime == AppRuntime::Official {
+        // The registration is read live by the runtime status; this only
+        // reports what the config saved.
+        return ProxyLaunchStatus {
+            managed_install: true,
+            runtime: Some(AppRuntime::Official),
+            current_version: Some(cfg.current_version.clone()),
+            known_latest: cfg.known_latest.clone(),
+            can_launch: false,
+            codex_exe: None,
+            product_name: "ChatGPT".into(),
+            running_versions: Vec::new(),
+            message: "官方安装由 Windows 管理".into(),
+        };
+    }
     match version_inventory(root, cfg) {
         Ok(inventory) if !inventory.versions.is_empty() => {
             let exe = proxy::resolve_codex_exe(root, cfg.use_current_junction);
             ProxyLaunchStatus {
                 managed_install: true,
+                runtime: Some(AppRuntime::Portable),
                 current_version: inventory.default_version,
                 known_latest: cfg.known_latest.clone(),
                 can_launch: exe.is_some(),
@@ -713,6 +1003,7 @@ pub fn proxy_launch_status(root: &Path, cfg: &Config) -> ProxyLaunchStatus {
         }
         _ => ProxyLaunchStatus {
             managed_install: true,
+            runtime: Some(AppRuntime::Portable),
             current_version: Some(cfg.current_version.clone()),
             known_latest: cfg.known_latest.clone(),
             can_launch: false,
@@ -770,6 +1061,10 @@ pub fn version_inventory(root: &Path, cfg: &Config) -> anyhow::Result<VersionInv
             root,
             cfg.install_mode,
         )?,
+        taken_entries: match cfg.runtime {
+            AppRuntime::Official => crate::installer::official_entry_conflicts(root),
+            AppRuntime::Portable => Vec::new(),
+        },
         versions,
     })
 }
@@ -821,8 +1116,11 @@ pub fn launch_result_from_outcome(outcome: proxy::LaunchOutcome) -> ProxyLaunchR
             switch_required: true,
             version: Some(target_version.clone()),
             product_name: None,
+            message: format!(
+                "请先退出 {}，再切换到 {target_version}",
+                running_versions.join("、")
+            ),
             running_versions,
-            message: format!("需要关闭当前版本后切换到 {target_version}"),
         },
     }
 }
@@ -857,6 +1155,22 @@ pub fn install_options_from_request(request: InstallRequest) -> Result<InstallOp
     })
 }
 
+/// Event for a portable install into `root`. The finished event names the
+/// app actually installed there (ChatGPT when the package holds both
+/// executables), never whatever the running assistant's own folder holds.
+pub fn install_event_for_root(root: &Path, msg: InstallMsg) -> InstallEvent {
+    let mut event = install_event_from_msg(msg);
+    if event.kind == InstallEventKind::Done {
+        let version = event.version.clone().unwrap_or_default();
+        if let Some(kind) = crate::versions::installed_app_kind(root, &version) {
+            let name = kind.display_name();
+            event.detail = format!("已安装 {name} 便携版 {version}");
+            event.product_name = Some(name.to_string());
+        }
+    }
+    event
+}
+
 pub fn install_event_from_msg(msg: InstallMsg) -> InstallEvent {
     match msg {
         InstallMsg::Phase { phase, detail } => InstallEvent {
@@ -866,6 +1180,7 @@ pub fn install_event_from_msg(msg: InstallMsg) -> InstallEvent {
             progress: None,
             version: None,
             message: None,
+            product_name: None,
         },
         InstallMsg::Progress(progress) => InstallEvent {
             kind: InstallEventKind::Progress,
@@ -874,6 +1189,7 @@ pub fn install_event_from_msg(msg: InstallMsg) -> InstallEvent {
             progress,
             version: None,
             message: None,
+            product_name: None,
         },
         InstallMsg::ProgressDetail {
             phase,
@@ -886,14 +1202,16 @@ pub fn install_event_from_msg(msg: InstallMsg) -> InstallEvent {
             progress,
             version: None,
             message: None,
+            product_name: None,
         },
         InstallMsg::Done { version } => InstallEvent {
             kind: InstallEventKind::Done,
             title: "安装完成".into(),
-            detail: format!("已安装官方桌面应用 {version}"),
+            detail: format!("已安装便携版 {version}"),
             progress: Some(1.0),
             version: Some(version),
             message: None,
+            product_name: None,
         },
         InstallMsg::Error(message) => {
             let cancelled = message == "安装已取消";
@@ -909,6 +1227,7 @@ pub fn install_event_from_msg(msg: InstallMsg) -> InstallEvent {
                 progress: None,
                 version: None,
                 message: Some(install_error_message(&message)),
+                product_name: None,
             }
         }
     }
@@ -916,6 +1235,9 @@ pub fn install_event_from_msg(msg: InstallMsg) -> InstallEvent {
 
 pub fn installer_defaults() -> InstallerDefaults {
     InstallerDefaults {
+        official_root: installer::official_assistant_root()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
         recommended_mode: BridgeInstallMode::User,
         recommended_fetcher: bridge_fetcher(Fetcher::Direct),
         modes: vec![
@@ -949,7 +1271,9 @@ fn install_mode_defaults(mode: InstallMode) -> InstallModeDefaults {
 
 fn install_mode_label(mode: InstallMode) -> &'static str {
     match mode {
-        InstallMode::Portable => "便携模式",
+        // Portable now names the installation method, so the old folder
+        // scope is described by where it goes instead.
+        InstallMode::Portable => "自选文件夹",
         InstallMode::User => "当前用户",
         InstallMode::System => "所有用户",
     }
@@ -1014,8 +1338,12 @@ fn phase_title(phase: &str) -> &'static str {
     match phase {
         "Elevating" => "正在请求管理员权限",
         "Downloading" => "正在下载",
+        "Copying" => "正在复制本地安装包",
         "Extracting" => "正在解压",
         "Finalizing" => "正在完成",
+        "Detecting" => "正在确认官方安装",
+        "Validating" => "正在检查助手目录",
+        "Integrating" => "正在创建快捷方式",
         _ => "正在安装",
     }
 }
@@ -1047,24 +1375,33 @@ fn launcher_error_title(message: &str) -> &'static str {
     "检查启动器更新失败"
 }
 
-fn launcher_skip_message(reason: &str) -> String {
+fn skip_message(reason: &str, subject: &str) -> String {
     if reason == "update_policy = never" {
         return "已关闭自动检查更新".into();
     }
     if reason.contains("skipped by user") {
-        return "已跳过这个启动器版本".into();
+        return format!("已跳过这个{subject}版本");
     }
     if reason.contains("suppressed") {
-        return "已暂缓启动器更新提醒".into();
+        return format!("已暂缓{subject}更新提醒");
     }
     if reason == "within cooldown" {
         return "已按设置检查，稍后会自动再检查".into();
     }
-    "暂不检查启动器更新".into()
+    format!("暂不检查{subject}更新")
 }
 
 fn install_error_message(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
+    if lower.contains("msix file does not exist") {
+        return "找不到所选的本地 MSIX 文件，请重新选择。".into();
+    }
+    if lower.contains("file is not an .msix or .msixbundle") {
+        return "所选文件不是 .msix 或 .msixbundle 安装包，请重新选择。".into();
+    }
+    if lower.contains("store msix moniker") {
+        return "无法从文件名识别版本。请保留 Microsoft Store 原始文件名，例如 OpenAI.Codex_26.422.2437.0_x64__2p2nqsd0c76g0.msix。".into();
+    }
     if lower.contains("rename ")
         && lower.contains(".partial -> ")
         && (lower.ends_with("(os error 5)") || lower.ends_with("(os error 32)"))

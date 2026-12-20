@@ -30,6 +30,12 @@ pub fn extract_app(
     version: &str,
     progress: &mut dyn FnMut(u64, Option<u64>) -> Result<()>,
 ) -> Result<PathBuf> {
+    // `version` names the folder replaced below; never let it climb out of
+    // `versions/` or name something that is not a plain version.
+    anyhow::ensure!(
+        crate::store::local_file::is_package_version(version),
+        "版本号“{version}”无效：版本号只能由数字和点组成"
+    );
     let versions_dir = install_root.join("versions");
     fs::create_dir_all(&versions_dir)
         .with_context(|| format!("creating {}", versions_dir.display()))?;

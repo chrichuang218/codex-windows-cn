@@ -55,13 +55,14 @@ export function formFromMode(defaults: InstallerDefaults, mode: InstallForm["mod
     keepVersions: modeDefaults.keepVersions,
     keepAllVersions: modeDefaults.keepAllVersions,
     fetcher: defaults.recommendedFetcher,
-    useCurrentJunction: modeDefaults.useCurrentJunction
+    useCurrentJunction: modeDefaults.useCurrentJunction,
+    localMsix: ""
   };
 }
 
 export function modeSubtitle(mode: InstallModeDefaults) {
   if (mode.mode === "portable") {
-    return "自包含目录，不写系统卸载入口";
+    return "放在任意文件夹，默认不写系统卸载入口";
   }
   if (mode.mode === "system") {
     return "安装到 Program Files，需要管理员权限";
@@ -98,6 +99,7 @@ function initialInstallDetail(fetcher: Fetcher) {
 
 export const installerStepLabel: Record<InstallerStep, string> = {
   welcome: "欢迎",
+  official: "官方安装",
   mode: "步骤 1 / 3",
   path: "步骤 2 / 3",
   options: "步骤 3 / 3",

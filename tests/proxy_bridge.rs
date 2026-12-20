@@ -173,6 +173,7 @@ fn reenabling_update_checks_clears_never_suppression() {
 fn test_config(use_current_junction: bool) -> Config {
     Config {
         install_mode: InstallMode::User,
+        runtime: codex_windows_cn::config::AppRuntime::Portable,
         current_version: "1.0.0".into(),
         update_policy: UpdatePolicy::default(),
         last_check_unix: None,

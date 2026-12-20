@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AppBridge,
+  AppRuntime,
+  OfficialEntry,
+  OfficialInstallMethod,
+  OfficialRootChoice,
+  RuntimeStatus,
   InstallEvent,
   LauncherUpdateAction,
   LauncherUpdateEvent,
@@ -16,10 +21,32 @@ import {
   fallbackUpdateStatus
 } from "./bridge";
 import type { InstallForm, InstallerStep, LoadedAppData, WorkspacePanel } from "./appTypes";
+import type { Feedback } from "./components/StatusMessage";
 import { formFromMode, initialInstallEvent, mergeInstallEvent, toPercent } from "./appModel";
+import { useOfficialPackage } from "./features/official/useOfficialPackage";
+
+/**
+ * Windows got the package (App Installer, administrator install) or the user
+ * went to the Store. `baseline` is the registration at that moment; only a
+ * later registration change counts as installed or updated.
+ */
+export type InstallVisit = {
+  baseline: string | null;
+  target: string | null;
+  via: "store" | OfficialInstallMethod;
+};
+
+/** Result of checking the folder typed for the official assistant; `input` is the text checked. */
+export type OfficialRootCheck =
+  | { kind: "checking"; input: string }
+  | { kind: "ok"; input: string; choice: OfficialRootChoice }
+  | { kind: "error"; input: string; message: string };
+
+/** Typing is checked after a short pause; the default folder right away. */
+const ROOT_CHECK_DELAY_MS = 250;
 
 function errorMessage(cause: unknown, fallback: string) {
-  return cause instanceof Error ? cause.message : fallback;
+  return cause instanceof Error ? cause.message : typeof cause === "string" && cause.trim() ? cause : fallback;
 }
 
 const updateReminderActions: UpdateAction[] = [
@@ -141,6 +168,7 @@ export function useAppController(bridge: AppBridge) {
   const [uninstallStatus, setUninstallStatus] =
     useState<LoadedAppData["uninstallStatus"] | null>(null);
   const [installForm, setInstallForm] = useState<InstallForm | null>(null);
+  const [localMsixError, setLocalMsixError] = useState<string | null>(null);
   const [installerStep, setInstallerStep] = useState<InstallerStep>("welcome");
   const [workspacePanel, setWorkspacePanel] = useState<WorkspacePanel>("home");
   const [forcedWorkspace, setForcedWorkspace] = useState(false);
@@ -162,6 +190,23 @@ export function useAppController(bridge: AppBridge) {
   const [uninstallState, setUninstallState] = useState<"idle" | "running">("idle");
   const [uninstallEvent, setUninstallEvent] = useState<UninstallEvent | null>(null);
   const [uninstallMessage, setUninstallMessage] = useState<string | null>(null);
+  const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
+  const runtimeRequest = useRef<Promise<RuntimeStatus> | null>(null);
+  // Chosen on the first installer screen; recommended, never switched for the user.
+  const [installRuntime, setInstallRuntime] = useState<AppRuntime>("official");
+  // Registration seen when Windows got the package or the Store opened; confirmed on return.
+  const [installVisit, setInstallVisit] = useState<InstallVisit | null>(null);
+  const [officialFeedback, setOfficialFeedback] = useState<Feedback | null>(null);
+  const [officialBusy, setOfficialBusy] = useState(false);
+  // Shortcuts or uninstall entry another installation already uses.
+  const [officialConflicts, setOfficialConflicts] = useState<OfficialEntry[]>([]);
+  // Assistant folder for the official installation: typed or picked text,
+  // its check, and the folder setup actually used.
+  const [officialRootInput, setOfficialRootInput] = useState<string | null>(null);
+  const [officialRootCheck, setOfficialRootCheck] = useState<OfficialRootCheck>({ kind: "checking", input: "" });
+  const [officialRootPicking, setOfficialRootPicking] = useState(false);
+  const [officialRootPickError, setOfficialRootPickError] = useState<string | null>(null);
+  const [officialSetupRoot, setOfficialSetupRoot] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [manualUpdateChecking, setManualUpdateChecking] = useState(false);
@@ -170,6 +215,42 @@ export function useAppController(bridge: AppBridge) {
   const launcherCheckPending = useRef<number | null>(null);
   const updateCheckGeneration = useRef(0);
   const launcherCheckGeneration = useRef(0);
+
+  const refreshRuntime = useCallback(async (force = false) => {
+    if (runtimeRequest.current && !force) return;
+    const request = bridge.getRuntimeStatus();
+    runtimeRequest.current = request;
+    try {
+      const next = await request;
+      if (runtimeRequest.current !== request) return;
+      setRuntime(current => JSON.stringify(current) === JSON.stringify(next) ? current : next);
+    } catch (cause) {
+      if (runtimeRequest.current === request) {
+        setRuntime(current => ({
+          runtime: current?.runtime ?? null,
+          official: null,
+          runningVersions: [],
+          officialError: errorMessage(cause, "无法读取运行状态")
+        }));
+      }
+    } finally {
+      if (runtimeRequest.current === request) runtimeRequest.current = null;
+    }
+  }, [bridge]);
+
+  useEffect(() => {
+    void refreshRuntime();
+    const refreshVisible = () => {
+      if (document.visibilityState === "visible") void refreshRuntime();
+    };
+    window.addEventListener("focus", refreshVisible);
+    document.addEventListener("visibilitychange", refreshVisible);
+    return () => {
+      runtimeRequest.current = null;
+      window.removeEventListener("focus", refreshVisible);
+      document.removeEventListener("visibilitychange", refreshVisible);
+    };
+  }, [refreshRuntime]);
 
   const refreshUpdateStatus = useCallback(async (proxy: LoadedAppData["proxyStatus"], manual = false) => {
     if (manual && updateCheckPending.current !== null) return;
@@ -264,6 +345,7 @@ export function useAppController(bridge: AppBridge) {
           setUninstallConfirmation(nextUninstallConfirmation);
           setUninstallStatus(nextUninstallStatus);
           setInstallForm(formFromMode(nextInstallerDefaults, nextInstallerDefaults.recommendedMode));
+          setOfficialRootInput(nextInstallerDefaults.officialRoot);
 
           setUpdateStatus(nextProxyStatus.managedInstall
             ? cachedUpdateStatusFromProxy(nextProxyStatus)
@@ -413,10 +495,17 @@ export function useAppController(bridge: AppBridge) {
     if (installEvent?.kind === "done") {
       setInstallState("idle");
       setInstallerStep("done");
-      bridge
-        .getVersionInventory()
-        .then((inventory) => setInstalledProductName(inventory.productName))
-        .catch(() => {});
+      // The finished event names what is in the target folder. The inventory
+      // reads the assistant's own folder, which for a fresh installer is not
+      // the install target, so it is only a fallback for older backends.
+      if (installEvent.productName) {
+        setInstalledProductName(installEvent.productName);
+      } else {
+        bridge
+          .getVersionInventory()
+          .then((inventory) => setInstalledProductName(inventory.productName))
+          .catch(() => {});
+      }
     }
     if (installEvent?.kind === "error") {
       setInstallState("idle");
@@ -512,14 +601,288 @@ export function useAppController(bridge: AppBridge) {
         keepAllVersions: installForm.keepAllVersions,
         fetcher: installForm.fetcher,
         useCurrentJunction: installForm.useCurrentJunction,
-        localMsix: null
+        localMsix: installForm.fetcher === "localFile" ? installForm.localMsix.trim() || null : null
       });
       setInstallCancellable(result.cancellable);
       setInstallState("running");
     } catch (cause) {
       setInstallState("idle");
-      setInstallFailure(cause instanceof Error ? cause.message : "安装启动失败");
+      setInstallFailure(errorMessage(cause, "安装启动失败"));
       setInstallerStep("error");
+    }
+  };
+
+  const pickLocalMsix = async () => {
+    setLocalMsixError(null);
+    try {
+      const path = await bridge.pickLocalMsix();
+      if (path) patchInstallForm({ localMsix: path });
+    } catch (cause) {
+      setLocalMsixError(errorMessage(cause, "无法打开文件选择窗口"));
+    }
+  };
+
+  // Only the installer wizard chooses a folder; an installed assistant uses its own.
+  const wizardOfficial = proxyStatus ? !proxyStatus.managedInstall && installRuntime === "official" : false;
+  const officialRoot =
+    officialRootCheck.kind === "ok" && officialRootCheck.input === officialRootInput
+      ? officialRootCheck.choice.root
+      : null;
+
+  useEffect(() => {
+    if (!wizardOfficial || officialRootInput === null) return;
+    const input = officialRootInput;
+    setOfficialRootCheck({ kind: "checking", input });
+    let active = true;
+    const delay = input === installerDefaults?.officialRoot ? 0 : ROOT_CHECK_DELAY_MS;
+    const timer = window.setTimeout(() => {
+      bridge.checkOfficialRoot(input).then(
+        (choice) => {
+          if (active) setOfficialRootCheck({ kind: "ok", input, choice });
+        },
+        (cause) => {
+          if (active) setOfficialRootCheck({ kind: "error", input, message: errorMessage(cause, "无法使用这个位置") });
+        }
+      );
+    }, delay);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [bridge, installerDefaults?.officialRoot, officialRootInput, wizardOfficial]);
+
+  useEffect(() => {
+    if (installerStep !== "official" || installRuntime !== "official" || !officialRoot) {
+      setOfficialConflicts([]);
+      return;
+    }
+    let active = true;
+    bridge.getOfficialSetupConflicts(officialRoot).then(
+      (next) => {
+        if (active) setOfficialConflicts(next);
+      },
+      // Setup checks again and keeps anything already in use.
+      () => {
+        if (active) setOfficialConflicts([]);
+      }
+    );
+    return () => {
+      active = false;
+    };
+  }, [bridge, installRuntime, installerStep, officialRoot]);
+
+  const startOfficialSetup = async () => {
+    if (!installForm || !officialRoot) {
+      return;
+    }
+    const free = (entry: OfficialEntry) => !officialConflicts.includes(entry);
+    setOfficialSetupRoot(officialRoot);
+
+    setInstallState("starting");
+    setInstallCancellable(false);
+    setInstallEvent({
+      kind: "phase",
+      title: "正在确认官方安装",
+      detail: "正在读取 Windows 应用注册信息。",
+      progress: null,
+      version: null,
+      message: null
+    });
+    setInstallFailure(null);
+    setInstallerStep("progress");
+
+    try {
+      await bridge.startOfficialSetup({
+        root: officialRoot,
+        createShortcut: installForm.createShortcut && free("startMenu"),
+        createDesktopShortcut: installForm.createDesktopShortcut && free("desktop"),
+        createAssistantDesktopShortcut:
+          installForm.createAssistantDesktopShortcut && free("assistantDesktop"),
+        registerUninstall: installForm.registerUninstall && free("uninstall")
+      });
+      setInstallState("running");
+    } catch (cause) {
+      setInstallState("idle");
+      setInstallFailure(errorMessage(cause, "设置启动失败"));
+      setInstallerStep("error");
+    }
+  };
+
+  // Opening the Store never counts as installing or updating; only a later
+  // registration change reported by the backend does.
+  const openOfficialStore = async (targetVersion: string | null) => {
+    setOfficialBusy(true);
+    setOfficialFeedback(null);
+    try {
+      const result = await bridge.openOfficialStore(targetVersion);
+      if (result.opened) {
+        setInstallVisit({ baseline: result.registeredVersion, target: targetVersion, via: "store" });
+        setOfficialFeedback({ message: result.message, tone: "info" });
+      } else {
+        setInstallVisit(null);
+        setOfficialFeedback({ message: result.message, tone: "success" });
+        if (proxyStatus) void refreshUpdateStatus(proxyStatus);
+      }
+    } catch (cause) {
+      setOfficialFeedback({ message: errorMessage(cause, "无法打开 Microsoft Store"), tone: "error" });
+    } finally {
+      setOfficialBusy(false);
+      void refreshRuntime(true);
+    }
+  };
+
+  // Portable installs never touch the official package folder. The wizard
+  // reads and writes packages only in a folder that passed the check.
+  const officialPackageEnabled = proxyStatus
+    ? proxyStatus.runtime === "official" || (wizardOfficial && officialRoot !== null)
+    : false;
+  const officialPackage = useOfficialPackage(
+    bridge,
+    officialPackageEnabled,
+    wizardOfficial ? officialRoot : null
+  );
+  const finishOfficialPackage = officialPackage.finish;
+  // The folder stays put while a package is being prepared or handed over,
+  // so a job never ends up in a folder other than the one shown.
+  const officialRootLocked =
+    officialPackage.event?.kind === "working" ||
+    officialPackage.picking ||
+    officialPackage.installing !== null ||
+    officialBusy ||
+    officialRootPicking ||
+    installState !== "idle";
+  const officialRootReady = !wizardOfficial || officialRoot !== null;
+
+  const changeOfficialRoot = (value: string) => {
+    if (officialRootLocked) return;
+    setOfficialRootPickError(null);
+    setOfficialRootInput(value);
+  };
+
+  const pickOfficialRoot = async () => {
+    if (officialRootLocked || officialRootInput === null) return;
+    setOfficialRootPickError(null);
+    setOfficialRootPicking(true);
+    try {
+      const picked = await bridge.pickOfficialRoot(officialRootInput);
+      if (picked) setOfficialRootInput(picked);
+    } catch (cause) {
+      setOfficialRootPickError(errorMessage(cause, "无法打开文件夹选择窗口"));
+    } finally {
+      setOfficialRootPicking(false);
+    }
+  };
+
+  const confirmOfficialInstall = useCallback(async (visitOverride?: InstallVisit) => {
+    const visit = visitOverride ?? installVisit;
+    if (!visit) {
+      void refreshRuntime(true);
+      return;
+    }
+    const { baseline, target, via } = visit;
+    setOfficialBusy(true);
+    if (!baseline || !target) {
+      // First install or repair: only a registration that Windows reports
+      // counts; opening the Store or an installer alone never does.
+      try {
+        const next = await bridge.getRuntimeStatus();
+        runtimeRequest.current = null;
+        setRuntime(next);
+        if (next.official) {
+          setInstallVisit(null);
+          if (!baseline) {
+            setOfficialFeedback({
+              message: `已检测到 Windows 中的 ${next.official.productName} ${next.official.version}`,
+              tone: "success"
+            });
+          } else {
+            setOfficialFeedback(null);
+          }
+          finishOfficialPackage();
+          if (proxyStatus) void refreshUpdateStatus(proxyStatus);
+        } else {
+          setOfficialFeedback({
+            message:
+              next.officialError ??
+              (via === "store"
+                ? "Windows 中还没有 ChatGPT。在 Microsoft Store 安装完成后回到这里，会再次检测。"
+                : "Windows 中还没有 ChatGPT，安装还没有生效：可能已取消、仍在进行或被策略阻止。完成后回到这里会再次检测。"),
+            tone: next.officialError ? "error" : "info"
+          });
+        }
+      } catch (cause) {
+        setOfficialFeedback({ message: errorMessage(cause, "无法重新检测官方安装"), tone: "error" });
+      } finally {
+        setOfficialBusy(false);
+      }
+      return;
+    }
+    try {
+      const result = await bridge.confirmOfficialUpdate(baseline, target);
+      const { outcome } = result;
+      if (result.finished) {
+        setInstallVisit(null);
+        setOfficialFeedback({ message: result.message, tone: "success" });
+        finishOfficialPackage();
+        if (proxyStatus) void refreshUpdateStatus(proxyStatus);
+      } else if (outcome.kind === "missing") {
+        setInstallVisit(null);
+        setOfficialFeedback({ message: result.message, tone: "error" });
+      } else {
+        if (outcome.kind === "partial") {
+          setInstallVisit({ baseline: outcome.version, target, via });
+        }
+        setOfficialFeedback({ message: result.message, tone: "info" });
+      }
+    } catch (cause) {
+      setOfficialFeedback({ message: errorMessage(cause, "无法重新检测官方安装"), tone: "error" });
+    } finally {
+      setOfficialBusy(false);
+      void refreshRuntime(true);
+    }
+  }, [bridge, finishOfficialPackage, installVisit, proxyStatus, refreshRuntime, refreshUpdateStatus]);
+
+  useEffect(() => {
+    if (!installVisit) return;
+    const confirmOnReturn = () => {
+      if (document.visibilityState === "visible") void confirmOfficialInstall();
+    };
+    window.addEventListener("focus", confirmOnReturn);
+    document.addEventListener("visibilitychange", confirmOnReturn);
+    return () => {
+      window.removeEventListener("focus", confirmOnReturn);
+      document.removeEventListener("visibilitychange", confirmOnReturn);
+    };
+  }, [confirmOfficialInstall, installVisit]);
+
+  // Hand the verified package to Windows. Nothing is reported as installed
+  // here: App Installer still asks the user, and every outcome is read back
+  // from the registration.
+  const installOfficialPackage = async (method: OfficialInstallMethod) => {
+    setOfficialFeedback(null);
+    const result = await officialPackage.install(method);
+    if (!result) return;
+    switch (result.kind) {
+      case "handedOver": {
+        const visit: InstallVisit = { baseline: result.baseline, target: result.target, via: method };
+        setInstallVisit(visit);
+        setOfficialFeedback({ message: result.message, tone: "info" });
+        if (method === "elevated") await confirmOfficialInstall(visit);
+        break;
+      }
+      case "alreadyCurrent":
+        setInstallVisit(null);
+        setOfficialFeedback({ message: result.message, tone: "success" });
+        void refreshRuntime(true);
+        if (proxyStatus) void refreshUpdateStatus(proxyStatus);
+        break;
+      case "blocked":
+        setOfficialFeedback({ message: result.message, tone: result.block === "cancelled" ? "info" : "error" });
+        break;
+      case "rejected":
+        setInstallVisit(null);
+        setOfficialFeedback({ message: result.message, tone: "error" });
+        break;
     }
   };
 
@@ -548,10 +911,11 @@ export function useAppController(bridge: AppBridge) {
     setLaunchState("launching");
     setLaunchMessage(null);
     try {
-      const result = await bridge.launchCodex();
+      const result = await bridge.launchCodex({ version: null, switchRunning: false });
+      void refreshRuntime(true);
       setLaunchMessage(result.message);
     } catch (cause) {
-      setLaunchMessage(cause instanceof Error ? cause.message : "启动应用失败");
+      setLaunchMessage(errorMessage(cause, "启动应用失败"));
     } finally {
       setLaunchState("idle");
     }
@@ -562,19 +926,26 @@ export function useAppController(bridge: AppBridge) {
       return;
     }
 
+    const official = installRuntime === "official";
+    // The folder setup just wrote, never the default or a folder typed since.
+    const root = official ? officialSetupRoot : installForm.root;
+    if (!root) {
+      setLaunchMessage("找不到刚设置的助手位置，请重新运行安装向导");
+      return;
+    }
     setLaunchState("launching");
     setLaunchMessage(null);
     try {
       const result = await bridge.launchInstalledCodex({
-        root: installForm.root,
-        useCurrentJunction: installForm.useCurrentJunction
+        root,
+        useCurrentJunction: official ? false : installForm.useCurrentJunction
       });
       if (result.productName) {
         setInstalledProductName(result.productName);
       }
       setLaunchMessage(result.message);
     } catch (cause) {
-      setLaunchMessage(cause instanceof Error ? cause.message : "启动应用失败");
+      setLaunchMessage(errorMessage(cause, "启动应用失败"));
     } finally {
       setLaunchState("idle");
     }
@@ -685,6 +1056,28 @@ export function useAppController(bridge: AppBridge) {
     bridge,
     cancelInstall,
     chooseMode,
+    chooseInstallRuntime: setInstallRuntime,
+    confirmOfficialInstall,
+    installOfficialPackage,
+    installRuntime,
+    installVisit,
+    officialBusy,
+    officialConflicts,
+    officialFeedback,
+    officialPackage,
+    officialRoot,
+    officialRootCheck,
+    officialRootInput,
+    officialRootLocked,
+    officialRootPickError,
+    officialRootPicking,
+    officialRootReady,
+    officialSetupRoot,
+    changeOfficialRoot,
+    pickOfficialRoot,
+    openOfficialStore,
+    savedRuntime: (proxyStatus?.managedInstall ? proxyStatus.runtime ?? "portable" : null) as AppRuntime | null,
+    startOfficialSetup,
     installEvent,
     installFailure,
     installForm,
@@ -709,8 +1102,13 @@ export function useAppController(bridge: AppBridge) {
     launchState,
     loadError,
     patchInstallForm,
+    pickLocalMsix,
+    localMsixError,
     proxyStatus,
+    runtime,
+    refreshRuntime,
     ready:
+      !!runtime &&
       !!status &&
       !!installerDefaults &&
       !!proxyStatus &&
@@ -742,4 +1140,4 @@ export function useAppController(bridge: AppBridge) {
 }
 
 export type AppController = ReturnType<typeof useAppController>;
-export type ReadyAppController = AppController & LoadedAppData;
+export type ReadyAppController = AppController & LoadedAppData & { runtime: RuntimeStatus };
