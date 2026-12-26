@@ -940,6 +940,13 @@ export function useAppController(bridge: AppBridge) {
     if (!(await officialPackage.download())) setOfficialFlow(null);
   };
 
+  // The click itself ends the wish to install. The job may be done already
+  // and still report "ready": that package is then kept, not installed.
+  const cancelOfficialPackage = () => {
+    setOfficialFlow((flow) => (flow?.stage === "preparing" ? null : flow));
+    return officialPackage.cancel();
+  };
+
   const pickOfficialPackage = () => {
     setOfficialFeedback(null);
     setOfficialAttention([]);
@@ -1168,6 +1175,7 @@ export function useAppController(bridge: AppBridge) {
     confirmOfficialInstall,
     installOfficialPackage,
     startOfficialUpdate,
+    cancelOfficialPackage,
     pickOfficialPackage,
     officialAttention,
     officialFlow,

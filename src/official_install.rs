@@ -312,7 +312,11 @@ fn prepare_inner(
     };
 
     if *source == PackageSource::Download {
-        if let Some(ready) = reuse_ready(root, &expect, env, publish) {
+        let kept = reuse_ready(root, &expect, env, publish);
+        // Checking the kept file again takes a while. A cancel pressed
+        // meanwhile must not be answered with "ready"; the file stays.
+        check_cancel(cancel)?;
+        if let Some(ready) = kept {
             return Ok(PackageEvent::ready(&ready, registered, env));
         }
     }

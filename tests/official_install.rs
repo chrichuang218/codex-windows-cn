@@ -690,6 +690,32 @@ fn a_cancel_pressed_while_the_file_is_saved_is_still_honored() {
 }
 
 #[test]
+fn a_cancel_pressed_while_a_kept_package_is_checked_again_is_honored() {
+    let root = TestRoot::new("cancel-reuse");
+    let env = FakeEnv::new(Some(OLD), spec(NEW));
+    let kept = download(&root, &env).package.unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let event = prepare(
+        root.path(),
+        &PackageSource::Download,
+        &env,
+        &cancel,
+        &mut |event| {
+            if event.phase == Some(PackagePhase::Verifying) {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        },
+    );
+    assert_eq!(event.kind, PackageEventKind::Cancelled, "{}", event.message);
+
+    // It was verified before this job: the next try needs no download.
+    assert!(Path::new(&kept.path).is_file());
+    assert_eq!(download(&root, &env).kind, PackageEventKind::Ready);
+    assert_eq!(env.downloads.get(), 1);
+}
+
+#[test]
 fn a_local_file_is_judged_by_content_and_the_original_stays() {
     let root = TestRoot::new("local");
     let it_dir = TestRoot::new("local-source");

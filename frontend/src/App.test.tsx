@@ -2911,8 +2911,9 @@ describe("Codex Windows 中文助手 shell", () => {
     });
 
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "更新并重启 ChatGPT" }));
+    expect(await screen.findByText(`新版 ${NEW} 已准备好`)).toBeVisible();
     progress = installStep("closing", { hold: "busy", message: "· 正在运行 git.exe\n完成后会自动继续。" });
+    fireEvent.click(screen.getByRole("button", { name: "更新并重启 ChatGPT" }));
     expect(await screen.findByText("等待 ChatGPT 完成任务")).toBeVisible();
     expect(screen.getByText("· 正在运行 git.exe")).toBeVisible();
     expect(screen.getByText("立即结束会中断正在进行的任务。")).toBeVisible();
@@ -2970,8 +2971,12 @@ describe("Codex Windows 中文助手 shell", () => {
     });
 
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "更新并重启 ChatGPT" }));
-    fireEvent.click(await screen.findByRole("button", { name: "取消" }));
+    // Before the stored package is known, the same button downloads first,
+    // and "取消" there belongs to the download, not to the install.
+    expect(await screen.findByText(`新版 ${NEW} 已准备好`)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "更新并重启 ChatGPT" }));
+    expect(await screen.findByText("正在退出 ChatGPT")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
     await waitFor(() => expect(cancelOfficialInstall).toHaveBeenCalledTimes(1));
     expect(await screen.findByText("正在切换到新版")).toBeVisible();
     expect(screen.getByText(/点取消时已经开始切换，这次更新会继续完成/)).toBeVisible();
@@ -3022,11 +3027,12 @@ describe("Codex Windows 中文助手 shell", () => {
     });
 
     render(<App bridge={bridge} />);
-    fireEvent.click(await screen.findByRole("button", { name: "立即更新" }));
+    expect(await screen.findByText(`新版 ${NEW} 已准备好`)).toBeVisible();
     progress = installStep("waiting", {
       message:
         "· 浏览器扩展的连接程序（extension-host.exe，由 ego.exe 启动）：请在该浏览器中暂时停用 ChatGPT 扩展，更新后再启用\n· 沙箱服务正在运行 git.exe：请等它完成，或在对应的任务中停止"
     });
+    fireEvent.click(screen.getByRole("button", { name: "立即更新" }));
     expect(await screen.findByText("等待占用结束")).toBeVisible();
     expect(screen.getByText(/由 ego\.exe 启动/)).toBeVisible();
     expect(screen.getByText(/沙箱服务正在运行 git\.exe/)).toBeVisible();
@@ -3070,7 +3076,8 @@ describe("Codex Windows 中文助手 shell", () => {
         })}
       />
     );
-    fireEvent.click(await screen.findByRole("button", { name: "立即更新" }));
+    expect(await screen.findByText(`新版 ${NEW} 已准备好`)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "立即更新" }));
     expect(await screen.findByText(/退出代码 0xC0000005，内存访问冲突/)).toBeVisible();
     expect(screen.queryByText(/已更新到/)).toBeNull();
   });
@@ -3373,6 +3380,44 @@ describe("Codex Windows 中文助手 shell", () => {
     backend.emit(readyPackage(NEW, OLD, { canElevate: true }));
     expect(await screen.findByText(`新版 ${NEW} 已准备好`)).toBeVisible();
     expect(backend.installs).toEqual([]);
+  });
+
+  test("a cancel while preparing is kept even if the package turns out ready", async () => {
+    // The job may end in the moment of the click: whatever the backend
+    // answers then, "ready" can still arrive after it.
+    for (const accepted of [true, false]) {
+      const cancelOfficialPackage = vi.fn(async () => accepted);
+      const cancelOfficialInstall = vi.fn(async () => false);
+      const backend = packageBackend(() => ({ kind: "rejected", message: "" }));
+      const bridge = makeBridge({
+        installed: true,
+        getProxyLaunchStatus: async () => officialProxyStatus(OLD),
+        getRuntimeStatus: async () => officialRuntime(OLD, true),
+        checkUpdateStatus: async () => officialUpdate(OLD, NEW),
+        ...backend.overrides(),
+        cancelOfficialPackage,
+        cancelOfficialInstall
+      });
+
+      const view = render(<App bridge={bridge} />);
+      fireEvent.click(await screen.findByRole("button", { name: "更新并重启 ChatGPT" }));
+      await waitFor(() => expect(backend.sources).toEqual([{ kind: "download" }]));
+      backend.emit(packageEvent({ phase: "verifying", message: "正在校验" }));
+      expect(await screen.findByText("正在校验微软签名")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "取消" }));
+      await waitFor(() => expect(cancelOfficialPackage).toHaveBeenCalledOnce());
+
+      backend.emit(readyPackage(NEW, OLD, { canElevate: true }));
+      expect(await screen.findByText(`新版 ${NEW} 已准备好`)).toBeVisible();
+      expect(backend.installs).toEqual([]);
+      expect(cancelOfficialInstall).not.toHaveBeenCalled();
+
+      // Installing it takes another click, without another download.
+      fireEvent.click(screen.getByRole("button", { name: "更新并重启 ChatGPT" }));
+      await waitFor(() => expect(backend.installs).toEqual(["elevated"]));
+      expect(backend.sources).toHaveLength(1);
+      view.unmount();
+    }
   });
 
   test("a background update while downloading is reported without installing", async () => {

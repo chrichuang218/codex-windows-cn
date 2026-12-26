@@ -256,7 +256,7 @@ function PreparingCard({ controller, event }: { controller: ReadyAppController; 
         : "当前步骤结束后停止，不保留未完成的文件。";
   return (
     <WorkingCard
-      actions={<CancelButton cancelling={pkg.cancelling} onCancel={() => void pkg.cancel()} />}
+      actions={<CancelButton cancelling={pkg.cancelling} onCancel={() => void controller.cancelOfficialPackage()} />}
       aside={
         event.done !== null ? `${formatBytes(event.done)}${event.total ? ` / ${formatBytes(event.total)}` : ""}` : null
       }
