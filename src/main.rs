@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use codex_windows_cn::{
+    app_exit::Act,
     bridge::{
         self, AppStatus, BridgeInstallMode, DesktopShortcutActionResult, InstallEvent,
         InstallRequest, InstallStart, InstallerDefaults, LaunchInstalledRequest, LaunchRequest,
@@ -9,12 +10,16 @@ use codex_windows_cn::{
         UninstallEvent, UninstallStart, UninstallStatus, UpdateAction, UpdateActionResult,
         UpdateStart, UpdateStatus, VersionActionResult, VersionInventory, VersionSettingsRequest,
     },
-    cleanup,
+    browser_connection, cleanup,
     config::{AppRuntime, Config, InstallMode},
     dialogs, elevate,
     elevated_progress::{ProgressReader, ProgressWriter},
-    installer, launcher_update, mode, official_install, official_location, official_package,
-    package_runtime, path_dialog, proxy, registry, safety, uninstall, updater, versions,
+    installer, launcher_update, mode,
+    official_exit::{OfficialExit, Reopened},
+    official_install, official_location, official_package,
+    package_in_use::{self, Step},
+    package_runtime, package_service, path_dialog, proxy, registry, safety, switch_permit,
+    uninstall, updater, versions,
     window_size::{self, Size, WindowSizeInput},
 };
 use serde::{Deserialize, Serialize};
@@ -49,6 +54,9 @@ static RUNTIME_CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static OFFICIAL_PACKAGE_EVENT: OnceLock<Mutex<Option<(PathBuf, official_install::PackageEvent)>>> =
     OnceLock::new();
 static OFFICIAL_PACKAGE_CANCEL: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+/// The administrator install in progress: where its cancel marker goes, and
+/// its latest progress (for example the programs it waits for).
+static OFFICIAL_DEPLOY: OnceLock<Mutex<Option<OfficialDeployState>>> = OnceLock::new();
 static OFFICIAL_CHOSEN_ROOTS: OnceLock<Mutex<Vec<ChosenRoot>>> = OnceLock::new();
 
 #[cfg(windows)]
@@ -86,6 +94,10 @@ fn uninstall_event_state() -> &'static Mutex<Option<UninstallEvent>> {
 fn official_package_event_state(
 ) -> &'static Mutex<Option<(PathBuf, official_install::PackageEvent)>> {
     OFFICIAL_PACKAGE_EVENT.get_or_init(|| Mutex::new(None))
+}
+
+fn official_deploy_state() -> &'static Mutex<Option<OfficialDeployState>> {
+    OFFICIAL_DEPLOY.get_or_init(|| Mutex::new(None))
 }
 
 fn official_package_cancel_state() -> &'static Mutex<Option<Arc<AtomicBool>>> {
@@ -449,9 +461,7 @@ impl official_install::PackageEnv for WindowsPackageEnv {
     }
 
     fn launch_app_installer(&self, path: &Path) -> Result<(), u32> {
-        official_package::launch_app_installer(path)
-            .map(|_| ())
-            .map_err(|error| error.code().0 as u32)
+        official_package::launch_app_installer(path).map_err(|error| error.code().0 as u32)
     }
 
     fn deploy_elevated(
@@ -634,27 +644,244 @@ fn open_official_package_folder(root: Option<String>) -> Result<(), String> {
     shell_open(&dir.to_string_lossy(), "无法打开安装包所在文件夹")
 }
 
+/// The running administrator install, as this window knows it.
+struct OfficialDeployState {
+    /// Decides between "cancel" and "switch"; see `switch_permit`.
+    permit: PathBuf,
+    progress: Option<OfficialInstallProgress>,
+    /// The cancel won: nothing will be installed.
+    cancelled: bool,
+    /// The user chose not to wait for ChatGPT's work or its question.
+    may_interrupt: bool,
+    /// ChatGPT was asked to close or ended, and has to be opened again.
+    app_touched: bool,
+    /// The user closed the window meanwhile: quit once all is given back.
+    quit: Option<tauri::AppHandle>,
+}
+
+/// What the administrator install is doing, for the window to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OfficialInstallProgress {
+    /// `checking`, `preparing`, `waiting`, `closing`, `releasing`,
+    /// `installing` or `restoring`.
+    step: &'static str,
+    /// While closing ChatGPT: why it waits for the user. `busy`: it works on
+    /// something; `window`: it asks something; `stuck`: it cannot be ended.
+    hold: Option<&'static str>,
+    /// The switch has not begun, as far as this window knows. Whether a
+    /// cancel is in time is only decided by its answer.
+    cancellable: bool,
+    message: String,
+    cancelling: bool,
+}
+
+/// Show `step` in the window. A cancel that won stays visible.
+fn show_official_deploy_step(step: Step, message: String) {
+    if let Ok(mut current) = official_deploy_state().lock() {
+        if let Some(state) = current.as_mut() {
+            state.show(step, None, message);
+        }
+    }
+}
+
+impl OfficialDeployState {
+    fn show(&mut self, step: Step, hold: Option<&'static str>, message: String) {
+        self.progress = Some(OfficialInstallProgress {
+            step: match step {
+                Step::Waiting { .. } => "waiting",
+                step => step.name(),
+            },
+            hold,
+            cancellable: step.cancellable(),
+            message,
+            cancelling: self.cancelled && step.cancellable(),
+        });
+    }
+
+    /// `true`: nothing will be installed. `false`: the switch has begun, or
+    /// Windows still asks for permission and "no" is the way to cancel.
+    fn cancel(&mut self) -> std::io::Result<bool> {
+        let Some(progress) = self.progress.as_mut() else {
+            return Ok(false);
+        };
+        if self.cancelled {
+            return Ok(true);
+        }
+        if !progress.cancellable {
+            return Ok(false);
+        }
+        self.cancelled = switch_permit::withdraw(&self.permit)?;
+        progress.cancelling = self.cancelled;
+        progress.cancellable = self.cancelled;
+        Ok(self.cancelled)
+    }
+}
+
+fn deploy_permit_path(request_path: &Path) -> PathBuf {
+    request_path.with_extension("permit")
+}
+
+/// Clears the progress and the permit when the install ends. If the user
+/// closed the window meanwhile, the assistant quits now.
+struct OfficialDeployGuard(PathBuf);
+
+impl Drop for OfficialDeployGuard {
+    fn drop(&mut self) {
+        let ended = official_deploy_state()
+            .lock()
+            .ok()
+            .and_then(|mut current| current.take());
+        let _ = std::fs::remove_file(&self.0);
+        if let Some(app) = ended.and_then(|state| state.quit) {
+            app.exit(0);
+        }
+    }
+}
+
+/// One look at the official app while it has to quit, and what follows from
+/// it. The decision and the act happen under the same lock as a cancel, so
+/// that nothing more is closed or ended once "cancelled" was answered.
+fn close_official_app(exit: &mut OfficialExit) {
+    let may_interrupt = match official_deploy_state().lock() {
+        Ok(current) => match current.as_ref() {
+            Some(state) if !state.cancelled => state.may_interrupt,
+            _ => return,
+        },
+        Err(_) => return,
+    };
+    let (view, act) = exit.look(may_interrupt);
+    let Ok(mut current) = official_deploy_state().lock() else {
+        return;
+    };
+    let Some(state) = current.as_mut().filter(|state| !state.cancelled) else {
+        return;
+    };
+    state.app_touched |= act != Act::Nothing;
+    exit.act(act);
+    let message = view.message(exit.product());
+    state.show(Step::Closing, view.hold(), message);
+}
+
+/// The window is being closed while ChatGPT is closed or the switch runs.
+/// `true`: finish and give everything back first, then quit.
+fn finish_official_deploy_first(app: &tauri::AppHandle) -> bool {
+    let Ok(mut current) = official_deploy_state().lock() else {
+        return false;
+    };
+    let Some(state) = current.as_mut() else {
+        return false;
+    };
+    let switching = state.progress.as_ref().is_some_and(|p| !p.cancellable);
+    if !switching && !state.app_touched {
+        // Nothing to give back: the helper notices and stops.
+        return false;
+    }
+    if let Err(cause) = state.cancel() {
+        eprintln!("无法取消更新：{cause}");
+    }
+    state.quit = Some(app.clone());
+    true
+}
+
 /// Run the administrator helper for this account and return what Windows'
-/// package manager said. The helper copies and verifies the file again.
+/// package manager said. The helper copies and verifies the file again and
+/// handles the package's service. What belongs to the user's own session,
+/// ChatGPT and the browser connections, is handled from here without its
+/// rights, and given back whatever the result is.
 fn run_official_deploy(
     package: &official_package::VerifiedPackage,
 ) -> Result<official_install::ElevatedDeploy, String> {
+    if official_deploy_state()
+        .lock()
+        .map_or(true, |current| current.is_some())
+    {
+        return Err("管理员安装正在进行，请等它结束".into());
+    }
     let user_sid = official_package::current_user_sid().map_err(|cause| format!("{cause:#}"))?;
     let request = official_install::DeployRequest {
         path: package.path.clone(),
         sha256: package.sha256.clone(),
         user_sid,
+        launcher_pid: std::process::id(),
     };
     let request_path = elevated_temp_path("official-deploy-request");
     let result_path = elevated_temp_path("official-deploy-result");
+    let permit = deploy_permit_path(&request_path);
     let raw = serde_json::to_vec(&request).map_err(|cause| format!("准备安装请求失败：{cause}"))?;
     std::fs::write(&request_path, raw).map_err(|cause| format!("写入安装请求失败：{cause}"))?;
+    let mut reader = match ProgressReader::create(&result_path) {
+        Ok(reader) => reader,
+        Err(cause) => {
+            let _ = std::fs::remove_file(&request_path);
+            return Err(format!("{cause:#}"));
+        }
+    };
+    match official_deploy_state().lock() {
+        Ok(mut current) if current.is_none() => {
+            *current = Some(OfficialDeployState {
+                permit: permit.clone(),
+                progress: None,
+                cancelled: false,
+                may_interrupt: false,
+                app_touched: false,
+                quit: None,
+            });
+        }
+        _ => {
+            let _ = std::fs::remove_file(&request_path);
+            return Err("管理员安装正在进行，请等它结束".into());
+        }
+    }
+    let _guard = OfficialDeployGuard(permit.clone());
+    if let Err(cause) = switch_permit::grant(&permit) {
+        let _ = std::fs::remove_file(&request_path);
+        return Err(format!("准备安装请求失败：{cause}"));
+    }
     let args = format!(
         "--deploy-official-package {} {}",
         quote_cli_path(&request_path),
         quote_cli_path(&result_path)
     );
-    let outcome = match elevate::respawn_elevated_wait(&args) {
+    // Only what the registration names is known to be the app. Until it can
+    // be read nothing is closed.
+    let installed_app = || {
+        let package = package_runtime::detect().ok().flatten()?;
+        Some(OfficialExit::new(&package))
+    };
+    let mut app = installed_app();
+    let mut connections = browser_connection::Released::default();
+    let mut switching = false;
+    let mut current = None;
+    let waited = elevate::respawn_elevated_wait_with_progress(&args, || {
+        if let Ok(Some(installer::InstallMsg::Phase { phase, detail })) = reader.read_latest() {
+            if let Some(step) = Step::from_name(&phase) {
+                current = Some(step);
+                switching |= !step.cancellable();
+                if step == Step::Releasing {
+                    connections.ask_all();
+                }
+                show_official_deploy_step(step, detail);
+            }
+        }
+        if current == Some(Step::Closing) {
+            if app.is_none() {
+                app = installed_app();
+            }
+            if let Some(app) = app.as_mut() {
+                close_official_app(app);
+            }
+        }
+    });
+    let reopened = match (&waited, &app) {
+        (Ok(_), Some(app)) if app.was_running() => {
+            let message = format!("正在重新打开 {}", app.product());
+            show_official_deploy_step(Step::Restoring, message);
+            app.reopen()
+        }
+        _ => Reopened::default(),
+    };
+    let outcome = match waited {
         Err(cause) => {
             let text = format!("{cause:#}");
             // ERROR_CANCELLED: the user declined the UAC prompt.
@@ -666,18 +893,118 @@ fn run_official_deploy(
             Ok(official_install::ElevatedDeploy::NotStarted(detail))
         }
         Ok(exit_code) => read_elevated_task_result(&result_path, "管理员安装", exit_code)
+            .map_err(|message| {
+                if message == abnormal_exit("管理员安装", exit_code) {
+                    format!(
+                        "{message}已校验的安装包仍保留；是否已更新以 Windows 中的实际版本为准。{}",
+                        if switching {
+                            stopped_service_note()
+                        } else {
+                            String::new()
+                        }
+                    )
+                } else {
+                    message
+                }
+            })
             .and_then(|value| {
                 serde_json::from_str::<official_install::DeployReport>(&value)
                     .map_err(|cause| format!("管理员安装结果无效：{cause}"))
             })
-            .map(|report| official_install::ElevatedDeploy::Finished {
-                code: report.code,
-                text: report.text,
+            .map_err(|message| {
+                // No report to put it in, but the user has to know.
+                let mut lines = vec![message];
+                lines.extend(reopened.unrestored.iter().cloned());
+                lines.join("\n")
+            })
+            .map(|mut report| {
+                report.recovery.restored.extend(reopened.restored.clone());
+                report
+                    .recovery
+                    .unrestored
+                    .extend(reopened.unrestored.clone());
+                add_browser_recovery(&mut connections, &mut report.recovery);
+                official_install::ElevatedDeploy::Finished(report)
             }),
     };
     let _ = std::fs::remove_file(&request_path);
     let _ = std::fs::remove_file(&result_path);
     outcome
+}
+
+/// The helper ended without a report during the switch, so it may not have
+/// started the service again. Only what Windows says now is reported.
+fn stopped_service_note() -> String {
+    if package_service::look().is_some_and(|service| !service.running) {
+        format!(
+            "官方的沙箱服务（{}）现在没有运行，请重启电脑，或在 Windows“服务”中启动它。",
+            package_service::NAME
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// Watch the browsers start the connections again that were asked to end.
+fn add_browser_recovery(
+    connections: &mut browser_connection::Released,
+    recovery: &mut official_install::Recovery,
+) {
+    if connections.is_empty() {
+        return;
+    }
+    show_official_deploy_step(
+        Step::Restoring,
+        "正在等待浏览器扩展重新连接，通常几秒".into(),
+    );
+    let (back, missing) = connections.wait_for_return();
+    recovery
+        .restored
+        .extend(back.iter().map(|browser| format!("{browser} 的扩展连接")));
+    recovery.unrestored.extend(missing.iter().map(|browser| {
+        format!(
+            "{browser} 的扩展还没有重新连接。如果更新时停用过它，请重新启用；否则重新打开该浏览器"
+        )
+    }));
+}
+
+/// The user chose not to wait: ChatGPT may be ended although it works on
+/// something or asks about unsaved content. Only for the running update.
+#[tauri::command]
+fn interrupt_official_app() -> Result<bool, String> {
+    let mut current = official_deploy_state()
+        .lock()
+        .map_err(|_| "安装状态已损坏，请重启中文助手".to_string())?;
+    Ok(match current.as_mut() {
+        Some(state) if !state.cancelled => {
+            state.may_interrupt = true;
+            true
+        }
+        _ => false,
+    })
+}
+
+/// Latest progress of the administrator install, polled by the window.
+#[tauri::command]
+fn official_install_progress() -> Option<OfficialInstallProgress> {
+    official_deploy_state()
+        .lock()
+        .ok()
+        .and_then(|current| current.as_ref().and_then(|state| state.progress.clone()))
+}
+
+/// Cancel the administrator install. `true` only if it certainly installs
+/// nothing; ChatGPT is opened again if it was closed for it. `false` once the
+/// switch began: it finishes within seconds and gives back what it stopped.
+#[tauri::command]
+fn cancel_official_install() -> Result<bool, String> {
+    let mut current = official_deploy_state()
+        .lock()
+        .map_err(|_| "安装状态已损坏，请重启中文助手".to_string())?;
+    match current.as_mut() {
+        Some(state) => state.cancel().map_err(|cause| format!("无法取消：{cause}")),
+        None => Ok(false),
+    }
 }
 
 /// Entry points (shortcuts, uninstall entry) another installation already
@@ -1594,21 +1921,51 @@ fn run_elevated_task_with_progress(
     read_elevated_task_result(result_path, operation, exit_code)
 }
 
+/// The helper's result. A helper that ended without writing one is reported
+/// by its exit code (a crash, for example), not by the missing file.
 fn read_elevated_task_result(
     result_path: &Path,
     operation: &str,
     exit_code: u32,
 ) -> Result<String, String> {
-    let raw = std::fs::read(result_path)
-        .map_err(|cause| format!("{operation}进程未返回结果（退出代码 {exit_code}）：{cause}"))?;
-    let result: ElevatedTaskResult = serde_json::from_slice(&raw)
-        .map_err(|cause| format!("{operation}结果无效（退出代码 {exit_code}）：{cause}"))?;
+    let abnormal = || abnormal_exit(operation, exit_code);
+    let raw = match std::fs::read(result_path) {
+        Ok(raw) => raw,
+        Err(_) if exit_code != 0 => return Err(abnormal()),
+        Err(cause) => return Err(format!("{operation}进程未返回结果（退出代码 0）：{cause}")),
+    };
+    let result: ElevatedTaskResult = match serde_json::from_slice(&raw) {
+        Ok(result) => result,
+        Err(_) if exit_code != 0 => return Err(abnormal()),
+        Err(cause) => return Err(format!("{operation}结果无效（退出代码 0）：{cause}")),
+    };
     match result {
         ElevatedTaskResult::Success { value } if exit_code == 0 => Ok(value),
-        ElevatedTaskResult::Success { .. } => {
-            Err(format!("{operation}进程异常退出（退出代码 {exit_code}）"))
-        }
+        ElevatedTaskResult::Success { .. } => Err(abnormal()),
         ElevatedTaskResult::Error { message } => Err(message),
+    }
+}
+
+fn abnormal_exit(operation: &str, exit_code: u32) -> String {
+    format!(
+        "{operation}进程异常退出（退出代码 {}），没有返回结果。",
+        exit_code_text(exit_code)
+    )
+}
+
+/// A process exit code as Windows tools show it: NTSTATUS and HRESULT values
+/// in hexadecimal, with the reason for the common crash codes.
+fn exit_code_text(code: u32) -> String {
+    let reason = match code {
+        0xC000_0005 => "，内存访问冲突",
+        0xC000_0409 => "，程序检测到错误后立即终止",
+        0xC000_00FD => "，栈溢出",
+        _ => "",
+    };
+    if code >= 0x8000_0000 {
+        format!("0x{code:08X}{reason}")
+    } else {
+        code.to_string()
     }
 }
 
@@ -1714,7 +2071,8 @@ fn run_system_uninstall_helper(result_path: &Path) -> i32 {
 /// the request: it refuses another account, copies the file into a folder
 /// only administrators can change, verifies that copy against the live
 /// registration and the hash the user saw, and only then asks Windows'
-/// package manager, without force options.
+/// package manager, without force options. Of the running programs it only
+/// touches the package's own service, after confirming whose it is.
 fn run_official_deploy_helper(request_path: &Path, result_path: &Path) -> i32 {
     let result = (|| -> Result<String, String> {
         if !elevate::is_elevated() {
@@ -1729,13 +2087,29 @@ fn run_official_deploy_helper(request_path: &Path, result_path: &Path) -> i32 {
         // The assistant folder may be anywhere the user chose; only a package
         // the assistant placed there is read with administrator rights.
         official_package::check_deploy_source(&request.path)?;
-        let registered = package_runtime::detect()
-            .map_err(|cause| format!("无法读取 Windows 中的官方安装：{cause:#}"))?
-            .map(|package| package.version);
+        let installed = package_runtime::detect()
+            .map_err(|cause| format!("无法读取 Windows 中的官方安装：{cause:#}"))?;
+        let registered = installed.as_ref().map(|package| package.version.clone());
         let expect = official_package::Expectation {
             registered: registered.as_deref(),
             architectures: official_package::platform_architectures(),
         };
+        let desktop = installed
+            .as_ref()
+            .map(package_runtime::OfficialPackage::desktop_programs)
+            .unwrap_or_default();
+        let context = package_in_use::Context {
+            product: installed
+                .as_ref()
+                .map_or("ChatGPT", |package| package.app_kind.display_name()),
+            main_app: installed
+                .as_ref()
+                .and_then(|package| package.aumid.split_once('!'))
+                .map(|(_, app)| app),
+            desktop: &desktop,
+        };
+        let mut progress = ProgressWriter::open(result_path).ok();
+        publish_step(&mut progress, Step::Checking, "正在复核安装包");
         let dir = official_package::admin_staging_dir().map_err(|cause| format!("{cause:#}"))?;
         let outcome = official_install::verified_copy(
             &request.path,
@@ -1745,22 +2119,138 @@ fn run_official_deploy_helper(request_path: &Path, result_path: &Path) -> i32 {
             &official_package::WindowsTrust,
         )
         .and_then(|copy| {
-            let report = match official_package::deploy(&copy) {
-                Ok(()) => official_install::DeployReport {
-                    code: 0,
-                    text: String::new(),
-                },
-                Err(error) => official_install::DeployReport {
-                    code: error.code,
-                    text: error.text,
-                },
+            let mut env = HelperDeploy {
+                package: &copy,
+                updating: installed.is_some(),
+                permit: deploy_permit_path(request_path),
+                claim: None,
+                launcher: official_package::WatchedProcess::open(request.launcher_pid),
+                progress,
+                started: std::time::Instant::now(),
             };
+            let outcome =
+                package_in_use::update_in_place(&mut env, &context, package_in_use::LIMITS);
+            let report = official_install::DeployReport::from(outcome);
             serde_json::to_string(&report).map_err(|cause| format!("无法返回安装结果：{cause}"))
         });
         let _ = std::fs::remove_dir_all(&dir);
         outcome
     })();
     finish_elevated_task(result_path, result)
+}
+
+fn publish_step(progress: &mut Option<ProgressWriter>, step: Step, message: &str) {
+    if let Some(progress) = progress.as_mut() {
+        let _ = progress.publish(installer::InstallMsg::Phase {
+            phase: step.name().into(),
+            detail: message.into(),
+        });
+    }
+}
+
+/// Windows' side of the administrator install: unpack and deploy the verified
+/// copy, stop and start the package's service, and watch the programs that
+/// keep the old version in use and the window.
+struct HelperDeploy<'a> {
+    package: &'a official_package::VerifiedPackage,
+    /// An installed version is replaced; a first install has nothing running.
+    updating: bool,
+    permit: PathBuf,
+    /// Held open while the switch runs, so that the window cannot cancel.
+    claim: Option<std::fs::File>,
+    launcher: Option<official_package::WatchedProcess>,
+    progress: Option<ProgressWriter>,
+    started: std::time::Instant,
+}
+
+impl package_in_use::DeployEnv for HelperDeploy<'_> {
+    fn stage(&mut self) -> Option<(u32, String)> {
+        use official_package::InstallBlock;
+        let error = official_package::stage(&self.package.path).err()?;
+        match official_package::classify_install_error(error.code) {
+            InstallBlock::Policy | InstallBlock::DiskFull | InstallBlock::Downgrade => {
+                Some((error.code, error.text))
+            }
+            // Unpacking ahead only shortens the switch. The install itself
+            // unpacks too and gives the answer that counts.
+            _ => None,
+        }
+    }
+
+    fn already_current(&mut self) -> bool {
+        matches!(
+            package_runtime::detect(),
+            Ok(Some(now)) if !official_package::is_newer(&self.package.version, &now.version)
+        )
+    }
+
+    fn deploy(&mut self) -> (u32, String) {
+        match official_package::deploy(&self.package.path) {
+            Ok(()) => (0, String::new()),
+            Err(error) => (error.code, error.text),
+        }
+    }
+
+    fn processes(&mut self) -> Vec<package_in_use::ProcessInfo> {
+        official_package::session_processes()
+    }
+
+    fn service_commands(&mut self) -> Vec<String> {
+        if self.updating {
+            package_service::commands()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn pause_service(&mut self) -> package_in_use::ServicePause {
+        if self.updating {
+            package_service::pause()
+        } else {
+            package_in_use::ServicePause::NotRunning
+        }
+    }
+
+    fn resume_service(&mut self) -> Result<(), String> {
+        package_service::resume()
+    }
+
+    fn stop(&mut self) -> Option<package_in_use::Stop> {
+        if self.claim.is_none() && switch_permit::withdrawn(&self.permit) {
+            return Some(package_in_use::Stop::Cancelled);
+        }
+        self.launcher
+            .as_ref()
+            .is_some_and(|launcher| launcher.exited())
+            .then_some(package_in_use::Stop::Closed)
+    }
+
+    fn claim_switch(&mut self) -> Result<(), package_in_use::Stop> {
+        match switch_permit::claim(&self.permit) {
+            Ok(Some(held)) => {
+                self.claim = Some(held);
+                Ok(())
+            }
+            Ok(None) => Err(package_in_use::Stop::Cancelled),
+            Err(_) => Err(package_in_use::Stop::Unclear),
+        }
+    }
+
+    fn release_claim(&mut self) {
+        self.claim = None;
+    }
+
+    fn report(&mut self, step: Step, message: &str) {
+        publish_step(&mut self.progress, step, message);
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1784,6 +2274,12 @@ enum CliHelperAction {
         result_path: String,
     },
     LaunchLatest,
+    /// Run for one browser connection that has to end for an update; checked
+    /// again before anything is sent to it.
+    AskBrowserHostExit {
+        pid: u32,
+        created: u64,
+    },
     /// Run by the temporary uninstall copy only; carries inherited handle
     /// values, never a path.
     FinishUninstall(cleanup::Handoff),
@@ -1824,6 +2320,13 @@ fn parse_cli_helper(mut args: impl Iterator<Item = String>) -> Result<Option<Cli
             result_path: args.next().ok_or(())?,
         },
         "--launch-latest" => CliHelperAction::LaunchLatest,
+        browser_connection::ASK_EXIT_FLAG => {
+            let mut number = || args.next().ok_or(())?.parse::<u64>().map_err(|_| ());
+            CliHelperAction::AskBrowserHostExit {
+                pid: u32::try_from(number()?).map_err(|_| ())?,
+                created: number()?,
+            }
+        }
         cleanup::FINISH_UNINSTALL_FLAG => {
             let (process, launcher, folder) = (
                 args.next().ok_or(())?,
@@ -1888,6 +2391,13 @@ fn run_cli_helper() -> Option<i32> {
             Path::new(&request_path),
             Path::new(&result_path),
         )),
+        CliHelperAction::AskBrowserHostExit { pid, created } => {
+            Some(if browser_connection::ask_to_exit(pid, created).is_ok() {
+                0
+            } else {
+                1
+            })
+        }
         CliHelperAction::LaunchLatest => {
             let result = proxy_context().and_then(|(root, cfg)| {
                 proxy::launch_selected(
@@ -1947,6 +2457,14 @@ fn main() {
             install_main_window_show_fallback(app.handle().clone());
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if finish_official_deploy_first(window.app_handle()) {
+                    api.prevent_close();
+                    let _ = window.minimize();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             app_status,
             installer_defaults,
@@ -1963,6 +2481,9 @@ fn main() {
             forget_installed_official_packages,
             cancel_official_package,
             install_official_package,
+            official_install_progress,
+            cancel_official_install,
+            interrupt_official_app,
             open_official_package_folder,
             cancel_install,
             install_status,
@@ -1998,6 +2519,36 @@ fn main() {
 #[cfg(test)]
 mod cli_tests {
     use super::{parse_cli_helper, CliHelperAction};
+
+    #[test]
+    fn a_helper_that_ends_without_a_result_is_reported_by_its_exit_code() {
+        use super::{exit_code_text, read_elevated_task_result};
+        assert_eq!(exit_code_text(0xC000_0005), "0xC0000005，内存访问冲突");
+        assert_eq!(exit_code_text(0x8007_3D02), "0x80073D02");
+        assert_eq!(exit_code_text(1), "1");
+
+        let dir = std::env::temp_dir().join(format!("codex-cn-result-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.json");
+        let crashed = read_elevated_task_result(&missing, "管理员安装", 0xC000_0005).unwrap_err();
+        assert_eq!(
+            crashed,
+            "管理员安装进程异常退出（退出代码 0xC0000005，内存访问冲突），没有返回结果。"
+        );
+        // A clean exit without a result still names the missing file.
+        assert!(read_elevated_task_result(&missing, "管理员安装", 0)
+            .unwrap_err()
+            .contains("未返回结果"));
+        // Progress lines or a cut-off file are not a result either.
+        let partial = dir.join("partial.json");
+        std::fs::write(&partial, b"{\"kind\":").unwrap();
+        assert!(
+            read_elevated_task_result(&partial, "管理员安装", 3221225477)
+                .unwrap_err()
+                .starts_with("管理员安装进程异常退出（退出代码 0xC0000005")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn update_checks_yield_while_runtime_config_is_locked() {
@@ -2130,6 +2681,85 @@ mod cli_tests {
             parse(&["--deploy-official-package", "request.json"]),
             Err(())
         );
+    }
+
+    #[test]
+    fn a_browser_connection_is_named_by_two_numbers_only() {
+        assert_eq!(
+            parse(&["--ask-browser-host-exit", "27200", "134113536000000000"]),
+            Ok(Some(CliHelperAction::AskBrowserHostExit {
+                pid: 27200,
+                created: 134113536000000000,
+            }))
+        );
+        for args in [
+            &["--ask-browser-host-exit"][..],
+            &["--ask-browser-host-exit", "27200"],
+            &["--ask-browser-host-exit", "ego.exe", "1"],
+            &["--ask-browser-host-exit", "-1", "1"],
+            &["--ask-browser-host-exit", "4294967296", "1"],
+            &["--ask-browser-host-exit", "27200", "1", "2"],
+        ] {
+            assert_eq!(parse(args), Err(()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn install_progress_can_be_cancelled_only_before_the_switch() {
+        use super::{official_deploy_state, show_official_deploy_step, OfficialDeployState, Step};
+        use codex_windows_cn::switch_permit;
+        let permit = std::env::temp_dir().join(format!("codex-cn-permit-{}", std::process::id()));
+        let _ = std::fs::remove_file(&permit);
+        switch_permit::grant(&permit).unwrap();
+        let progress = || {
+            official_deploy_state()
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|state| state.progress.clone())
+                .expect("progress")
+        };
+        assert_eq!(super::interrupt_official_app(), Ok(false));
+        *official_deploy_state().lock().unwrap() = Some(OfficialDeployState {
+            permit: permit.clone(),
+            progress: None,
+            cancelled: false,
+            may_interrupt: false,
+            app_touched: false,
+            quit: None,
+        });
+        // The administrator prompt is still open: nothing to cancel here.
+        assert_eq!(super::cancel_official_install(), Ok(false));
+
+        show_official_deploy_step(Step::Installing, "切换".into());
+        assert!(!progress().cancellable);
+        assert_eq!(super::cancel_official_install(), Ok(false));
+        assert!(permit.exists());
+
+        // The window still shows "closing", but the helper has just begun to
+        // switch: refused, not cancelled, and no longer offered.
+        show_official_deploy_step(Step::Closing, "正在退出 ChatGPT".into());
+        assert!(progress().cancellable);
+        let held = switch_permit::claim(&permit).unwrap().expect("allowed");
+        assert_eq!(super::cancel_official_install(), Ok(false));
+        assert!(!progress().cancellable && !progress().cancelling);
+        drop(held);
+
+        // The helper waits again.
+        show_official_deploy_step(Step::Waiting { app: true }, "ChatGPT".into());
+        assert_eq!(progress().step, "waiting");
+        assert_eq!(super::interrupt_official_app(), Ok(true));
+        assert_eq!(super::cancel_official_install(), Ok(true));
+        assert!(progress().cancelling);
+        assert!(switch_permit::claim(&permit).unwrap().is_none());
+        // It stays cancelled, whatever the helper still reports, and nothing
+        // more may be ended.
+        show_official_deploy_step(Step::Closing, "正在退出 ChatGPT".into());
+        assert!(progress().cancelling);
+        assert_eq!(super::cancel_official_install(), Ok(true));
+        assert_eq!(super::interrupt_official_app(), Ok(false));
+
+        *official_deploy_state().lock().unwrap() = None;
     }
 
     #[test]

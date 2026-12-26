@@ -7,7 +7,6 @@ import {
   Copy,
   Download,
   ExternalLink,
-  FileUp,
   FolderOpen,
   HardDrive,
   Info,
@@ -634,9 +633,8 @@ function OverviewPanel({
   );
 }
 
-// Official installs: one launch button and one update row. The package is
-// managed by Windows; updates are downloaded from Microsoft, verified and
-// handed to Windows by the assistant.
+// Official installs: one launch button and one update card. The app is
+// managed by Windows and may also update itself; the card follows either way.
 function OfficialOverviewPanel({
   busy,
   controller,
@@ -648,43 +646,13 @@ function OfficialOverviewPanel({
   feedback: Feedback | null;
   onLaunch: () => void;
 }) {
-  const {
-    applyUpdateAction,
-    confirmOfficialInstall,
-    installVisit,
-    officialBusy,
-    officialFeedback,
-    officialPackage,
-    runtime,
-    updateStatus
-  } = controller;
+  const { officialPackage, runtime, updateStatus } = controller;
   const { official, officialError } = runtime;
-  const checking = controller.manualUpdateChecking;
   const returning = Boolean(official?.running);
   const LaunchIcon = returning ? AppWindow : Play;
   const productName = official?.productName ?? updateStatus.productName ?? "ChatGPT";
-  const target = updateStatus.kind === "available" ? updateStatus.latestVersion : null;
-  const deferActions = updateDeferActionOrder.filter((action) =>
-    updateStatus.actions.includes(action)
-  );
-  const packageKind = officialPackage.event?.kind;
-  const packageActive = packageKind === "working" || packageKind === "ready";
-  const packageOutcome = packageKind === "failed" || packageKind === "cancelled" || packageKind === "notNeeded";
-  const updateOffered = !checking && target !== null && updateStatus.actions.includes("updateNow");
-  // A package from IT needs no update check: offline, a failed or deferred
-  // check, or one that found nothing newer still lets the user pick it. The
-  // full card appears once something is under way or has a result to show.
-  const showPackage =
-    official !== null &&
-    (packageActive ||
-      packageOutcome ||
-      officialPackage.error !== null ||
-      (installVisit !== null && installVisit.via !== "store") ||
-      updateOffered);
-  const showLocalEntry = official !== null && !showPackage;
-  // The package card has its own recheck once Windows got the file.
-  const bandRecheck =
-    installVisit !== null && official !== null && (installVisit.via === "store" || packageKind !== "ready");
+  // Starting the app during the few seconds of the switch would block it.
+  const switching = officialPackage.installProgress !== null && !officialPackage.installProgress.cancellable;
 
   return (
     <section className="console-view overview-view">
@@ -695,11 +663,11 @@ function OfficialOverviewPanel({
           <p>
             {official
               ? "官方安装，由 Windows 管理"
-              : officialError ?? "Windows 中没有找到 ChatGPT，可由助手下载官方安装包重新安装。"}
+              : officialError ?? "Windows 中没有找到 ChatGPT，可以在下面重新安装。"}
           </p>
         </div>
         {official ? (
-          <button className="launch-button" disabled={busy} onClick={onLaunch} type="button">
+          <button className="launch-button" disabled={busy || switching} onClick={onLaunch} type="button">
             {busy ? <LoaderCircle className="spin" size={20} /> : (
               <LaunchIcon size={20} fill={returning ? "none" : "currentColor"} aria-hidden="true" />
             )}
@@ -709,77 +677,7 @@ function OfficialOverviewPanel({
       </div>
 
       {feedback ? <StatusMessage tone={feedback.tone}>{feedback.message}</StatusMessage> : null}
-      {!official ? (
-        <>
-          <OfficialPackageCard controller={controller} target={null} />
-          <div className="official-actions">
-            <button
-              className="button secondary"
-              disabled={officialBusy}
-              onClick={() => void confirmOfficialInstall()}
-              type="button"
-            >
-              <RefreshCw size={15} />
-              重新检测
-            </button>
-          </div>
-        </>
-      ) : null}
-
-      <div className="update-band">
-        <div>
-          <span className="section-label">{productName} 更新</span>
-          <strong aria-live="polite">{checking ? "正在检查更新…" : updateStatus.title}</strong>
-          {checking ? <CheckProgress /> : <span className="update-detail">{updateStatus.message}</span>}
-        </div>
-        <div className="update-actions">
-          {bandRecheck ? (
-            <button
-              className="button primary"
-              disabled={officialBusy}
-              onClick={() => void confirmOfficialInstall()}
-              type="button"
-            >
-              {officialBusy ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
-              重新检测
-            </button>
-          ) : !checking && updateStatus.kind === "upToDate" ? (
-            <span className="verified-state"><CheckCircle2 size={16} /> 已同步</span>
-          ) : null}
-          <button
-            className="button secondary"
-            disabled={checking}
-            onClick={() => void controller.checkUpdateNow()}
-            type="button"
-          >
-            <RefreshCw size={15} />{checking ? "正在检查…" : "检查更新"}
-          </button>
-        </div>
-      </div>
-
-      {showPackage ? (
-        <OfficialPackageCard controller={controller} offerDownload={updateOffered} target={target} />
-      ) : null}
-      {showLocalEntry ? (
-        <div className="package-local-entry">
-          <span>无法联网检查更新，或 IT 已提供安装包时，可直接选择本地安装包。</span>
-          <button
-            className="button subtle"
-            disabled={officialBusy || officialPackage.picking}
-            onClick={() => void officialPackage.pickLocal()}
-            type="button"
-          >
-            {officialPackage.picking ? <LoaderCircle className="spin" size={15} /> : <FileUp size={15} />}
-            使用本地安装包
-          </button>
-        </div>
-      ) : null}
-      {!checking && !installVisit && !packageActive && deferActions.length > 0 ? (
-        <DeferActions actions={deferActions} labels={updateActionLabels} onSelect={applyUpdateAction} />
-      ) : null}
-      {officialFeedback ? (
-        <StatusMessage tone={officialFeedback.tone}>{officialFeedback.message}</StatusMessage>
-      ) : null}
+      <OfficialPackageCard controller={controller} />
     </section>
   );
 }

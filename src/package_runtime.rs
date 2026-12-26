@@ -1,11 +1,11 @@
 //! Discover and activate the signed desktop package for this Windows user.
 //! Package files are owned by Windows, never by the portable version manager.
 use crate::versions::AppKind;
+use crate::winrt::Apartment;
 use anyhow::{bail, ensure, Context, Result};
 use quick_xml::{events::Event, Reader};
 use std::path::{Path, PathBuf};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
 const FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 
@@ -17,20 +17,6 @@ pub struct OfficialPackage {
     pub full_name: String,
     pub aumid: String,
     pub has_skydive: bool,
-}
-
-// Balance every successful initialization, including S_FALSE on a reused worker.
-struct Apartment;
-impl Apartment {
-    fn enter() -> Result<Self> {
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-        Ok(Self)
-    }
-}
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe { RoUninitialize() }
-    }
 }
 
 pub fn detect() -> Result<Option<OfficialPackage>> {
@@ -144,7 +130,27 @@ impl OfficialPackage {
         }
     }
 
+    /// The desktop programs in the package folder: ChatGPT (or Codex) and
+    /// Skydive.
+    pub fn desktop_programs(&self) -> Vec<String> {
+        let mut programs = vec![self.executable.to_string_lossy().into_owned()];
+        if let Some(dir) = self.executable.parent().filter(|_| self.has_skydive) {
+            let skydive = dir.join(r"resources\skydive\Skydive.exe");
+            programs.push(skydive.to_string_lossy().into_owned());
+        }
+        programs
+    }
+
     pub fn activate(&self) -> Result<u32> {
+        self.activate_id(&self.aumid)
+    }
+
+    /// Open the application `app` of this package, for example `Skydive`.
+    pub fn activate_app(&self, app: &str) -> Result<u32> {
+        self.activate_id(&format!("{FAMILY}!{app}"))
+    }
+
+    fn activate_id(&self, aumid: &str) -> Result<u32> {
         use windows::Win32::System::Com::{
             CoAllowSetForegroundWindow, CoCreateInstance, CLSCTX_LOCAL_SERVER,
         };
@@ -152,7 +158,7 @@ impl OfficialPackage {
             ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
         };
         let _apartment = Apartment::enter()?;
-        let id = HSTRING::from(&self.aumid);
+        let id = HSTRING::from(aumid);
         let pid = unsafe {
             let manager: IApplicationActivationManager =
                 CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
@@ -190,6 +196,27 @@ mod tests {
         assert!(
             entrypoints(r#"<Application Id="Skydive" Executable="app/ChatGPT.exe"/>"#).is_err()
         );
+    }
+
+    #[test]
+    fn desktop_programs_are_named_by_their_full_path() {
+        let mut package = OfficialPackage {
+            version: "26.1218.6710.0".into(),
+            app_kind: AppKind::ChatGpt,
+            executable: PathBuf::from(r"C:\Pkg\app\ChatGPT.exe"),
+            full_name: String::new(),
+            aumid: format!("{FAMILY}!App"),
+            has_skydive: true,
+        };
+        assert_eq!(
+            package.desktop_programs(),
+            [
+                r"C:\Pkg\app\ChatGPT.exe",
+                r"C:\Pkg\app\resources\skydive\Skydive.exe"
+            ]
+        );
+        package.has_skydive = false;
+        assert_eq!(package.desktop_programs(), [r"C:\Pkg\app\ChatGPT.exe"]);
     }
 
     #[test]

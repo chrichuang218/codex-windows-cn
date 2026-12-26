@@ -22,8 +22,14 @@ import {
 } from "./bridge";
 import type { InstallForm, InstallerStep, LoadedAppData, WorkspacePanel } from "./appTypes";
 import type { Feedback } from "./components/StatusMessage";
-import { formFromMode, initialInstallEvent, mergeInstallEvent, toPercent } from "./appModel";
-import { useOfficialPackage } from "./features/official/useOfficialPackage";
+import {
+  compareDottedVersion,
+  formFromMode,
+  initialInstallEvent,
+  mergeInstallEvent,
+  toPercent
+} from "./appModel";
+import { officialInstallMethod, useOfficialPackage } from "./features/official/useOfficialPackage";
 
 /**
  * Windows got the package (App Installer, administrator install) or the user
@@ -36,6 +42,9 @@ export type InstallVisit = {
   via: "store" | OfficialInstallMethod;
 };
 
+/** One click on "更新": download and verify, then install, confirm and restore. */
+export type OfficialFlow = { stage: "preparing" | "installing" };
+
 /** Result of checking the folder typed for the official assistant; `input` is the text checked. */
 export type OfficialRootCheck =
   | { kind: "checking"; input: string }
@@ -44,6 +53,14 @@ export type OfficialRootCheck =
 
 /** Typing is checked after a short pause; the default folder right away. */
 const ROOT_CHECK_DELAY_MS = 250;
+
+/** Join short statements that may or may not end with a full stop. */
+function sentences(...parts: (string | null)[]) {
+  return parts
+    .filter((part): part is string => Boolean(part))
+    .map((part) => part.replace(/。$/, ""))
+    .join("。");
+}
 
 function errorMessage(cause: unknown, fallback: string) {
   return cause instanceof Error ? cause.message : typeof cause === "string" && cause.trim() ? cause : fallback;
@@ -57,21 +74,6 @@ const updateReminderActions: UpdateAction[] = [
   "snoozeSevenDays",
   "never"
 ];
-
-function compareDottedVersion(left: string, right: string) {
-  const leftParts = left.split(".").map((part) => Number.parseInt(part, 10) || 0);
-  const rightParts = right.split(".").map((part) => Number.parseInt(part, 10) || 0);
-  const count = Math.max(leftParts.length, rightParts.length);
-
-  for (let index = 0; index < count; index++) {
-    const diff = (leftParts[index] ?? 0) - (rightParts[index] ?? 0);
-    if (diff !== 0) {
-      return diff;
-    }
-  }
-
-  return 0;
-}
 
 function cachedUpdateStatusFromProxy(
   proxyStatus: LoadedAppData["proxyStatus"]
@@ -198,6 +200,11 @@ export function useAppController(bridge: AppBridge) {
   const [installVisit, setInstallVisit] = useState<InstallVisit | null>(null);
   const [officialFeedback, setOfficialFeedback] = useState<Feedback | null>(null);
   const [officialBusy, setOfficialBusy] = useState(false);
+  const [officialFlow, setOfficialFlow] = useState<OfficialFlow | null>(null);
+  // Stopped for an update and not running again, each with what to do.
+  const [officialAttention, setOfficialAttention] = useState<string[]>([]);
+  // The registered version this window already told the user about.
+  const seenOfficialVersion = useRef<string | null>(null);
   // Shortcuts or uninstall entry another installation already uses.
   const [officialConflicts, setOfficialConflicts] = useState<OfficialEntry[]>([]);
   // Assistant folder for the official installation: typed or picked text,
@@ -713,6 +720,7 @@ export function useAppController(bridge: AppBridge) {
   const openOfficialStore = async (targetVersion: string | null) => {
     setOfficialBusy(true);
     setOfficialFeedback(null);
+    setOfficialAttention([]);
     try {
       const result = await bridge.openOfficialStore(targetVersion);
       if (result.opened) {
@@ -720,6 +728,7 @@ export function useAppController(bridge: AppBridge) {
         setOfficialFeedback({ message: result.message, tone: "info" });
       } else {
         setInstallVisit(null);
+        seenOfficialVersion.current = result.registeredVersion;
         setOfficialFeedback({ message: result.message, tone: "success" });
         if (proxyStatus) void refreshUpdateStatus(proxyStatus);
       }
@@ -748,6 +757,7 @@ export function useAppController(bridge: AppBridge) {
     officialPackage.event?.kind === "working" ||
     officialPackage.picking ||
     officialPackage.installing !== null ||
+    officialFlow !== null ||
     officialBusy ||
     officialRootPicking ||
     installState !== "idle";
@@ -787,6 +797,7 @@ export function useAppController(bridge: AppBridge) {
       try {
         const next = await bridge.getRuntimeStatus();
         runtimeRequest.current = null;
+        if (next.official) seenOfficialVersion.current = next.official.version;
         setRuntime(next);
         if (next.official) {
           setInstallVisit(null);
@@ -820,6 +831,7 @@ export function useAppController(bridge: AppBridge) {
     try {
       const result = await bridge.confirmOfficialUpdate(baseline, target);
       const { outcome } = result;
+      if (outcome.kind !== "missing") seenOfficialVersion.current = outcome.version;
       if (result.finished) {
         setInstallVisit(null);
         setOfficialFeedback({ message: result.message, tone: "success" });
@@ -829,7 +841,8 @@ export function useAppController(bridge: AppBridge) {
         setInstallVisit(null);
         setOfficialFeedback({ message: result.message, tone: "error" });
       } else {
-        if (outcome.kind === "partial") {
+        // The administrator install is over; there is no window to return to.
+        if (outcome.kind === "partial" && via !== "elevated") {
           setInstallVisit({ baseline: outcome.version, target, via });
         }
         setOfficialFeedback({ message: result.message, tone: "info" });
@@ -855,36 +868,131 @@ export function useAppController(bridge: AppBridge) {
     };
   }, [confirmOfficialInstall, installVisit]);
 
+  // What the last check found, unless Windows already has it: the app may
+  // have updated itself since.
+  const officialVersion = runtime?.official?.version ?? null;
+  const officialTarget =
+    updateStatus.kind === "available" &&
+    updateStatus.latestVersion &&
+    (!officialVersion || compareDottedVersion(updateStatus.latestVersion, officialVersion) > 0)
+      ? updateStatus.latestVersion
+      : null;
+
   // Hand the verified package to Windows. Nothing is reported as installed
-  // here: App Installer still asks the user, and every outcome is read back
-  // from the registration.
+  // here: every outcome is read back from the registration, and only what
+  // Windows reports as running again is called restored. The backend quits a
+  // running ChatGPT for the update and opens it again, whatever the result.
   const installOfficialPackage = async (method: OfficialInstallMethod) => {
     setOfficialFeedback(null);
+    setOfficialAttention([]);
+    // An earlier hand-over no longer applies while this one runs.
+    setInstallVisit(null);
+    setOfficialFlow({ stage: "installing" });
     const result = await officialPackage.install(method);
-    if (!result) return;
-    switch (result.kind) {
+    switch (result?.kind) {
       case "handedOver": {
         const visit: InstallVisit = { baseline: result.baseline, target: result.target, via: method };
-        setInstallVisit(visit);
-        setOfficialFeedback({ message: result.message, tone: "info" });
-        if (method === "elevated") await confirmOfficialInstall(visit);
+        if (method === "elevated") {
+          await confirmOfficialInstall(visit);
+        } else {
+          setInstallVisit(visit);
+        }
         break;
       }
       case "alreadyCurrent":
-        setInstallVisit(null);
+        seenOfficialVersion.current = result.version;
         setOfficialFeedback({ message: result.message, tone: "success" });
-        void refreshRuntime(true);
         if (proxyStatus) void refreshUpdateStatus(proxyStatus);
         break;
       case "blocked":
         setOfficialFeedback({ message: result.message, tone: result.block === "cancelled" ? "info" : "error" });
         break;
       case "rejected":
-        setInstallVisit(null);
         setOfficialFeedback({ message: result.message, tone: "error" });
         break;
     }
+    const recovery = result?.kind === "handedOver" || result?.kind === "blocked" ? result.recovery : undefined;
+    const restored = recovery?.restored.length ? `已恢复：${recovery.restored.join("、")}` : null;
+    if (restored) {
+      setOfficialFeedback((current) => ({
+        message: sentences(current?.message ?? null, restored),
+        tone: current?.tone ?? "info"
+      }));
+    }
+    setOfficialAttention(recovery?.unrestored ?? []);
+    setOfficialFlow(null);
+    void refreshRuntime(true);
   };
+
+  /** The one button: get the newest package if needed, then install it. */
+  const startOfficialUpdate = async () => {
+    const { event } = officialPackage;
+    const stored = event?.kind === "ready" ? event.package?.version : undefined;
+    const method = event?.kind === "ready" ? officialInstallMethod(event) : null;
+    if (stored && method && !(officialTarget && compareDottedVersion(officialTarget, stored) > 0)) {
+      await installOfficialPackage(method);
+      return;
+    }
+    setOfficialFeedback(null);
+    setOfficialAttention([]);
+    setInstallVisit(null);
+    setOfficialFlow({ stage: "preparing" });
+    if (!(await officialPackage.download())) setOfficialFlow(null);
+  };
+
+  const pickOfficialPackage = () => {
+    setOfficialFeedback(null);
+    setOfficialAttention([]);
+    return officialPackage.pickLocal();
+  };
+
+  const packageKind = officialPackage.event?.kind;
+  useEffect(() => {
+    if (officialFlow?.stage !== "preparing") return;
+    const { event } = officialPackage;
+    if (event?.kind === "ready") {
+      const method = officialInstallMethod(event);
+      if (method) void installOfficialPackage(method);
+      else setOfficialFlow(null);
+    } else if (event?.kind === "failed" || event?.kind === "cancelled") {
+      setOfficialFlow(null);
+    } else if (event?.kind === "notNeeded") {
+      setOfficialFlow(null);
+      if (event.registeredVersion) seenOfficialVersion.current = event.registeredVersion;
+      void refreshRuntime(true);
+      if (proxyStatus) void refreshUpdateStatus(proxyStatus);
+    }
+    // Runs once per finished download; the functions are recreated every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [officialFlow, packageKind]);
+
+  // Updated from somewhere else, for example in ChatGPT itself: follow it.
+  useEffect(() => {
+    const previous = seenOfficialVersion.current;
+    if (!officialVersion || officialVersion === previous) return;
+    // The first version seen, and this window's own installs, are no news.
+    if (previous && officialFlow?.stage !== "installing" && proxyStatus?.runtime === "official") {
+      if (installVisit) {
+        if (!officialBusy) void confirmOfficialInstall();
+        return;
+      }
+      if (officialFlow && !officialTarget) {
+        setOfficialFlow(null);
+        void officialPackage.cancel();
+      }
+      if (compareDottedVersion(officialVersion, previous) > 0) {
+        setOfficialFeedback({
+          message: `${runtime?.official?.productName ?? "应用"} 已更新到 ${officialVersion}，这里已同步`,
+          tone: "success"
+        });
+      }
+      finishOfficialPackage();
+      void refreshUpdateStatus(proxyStatus);
+    }
+    seenOfficialVersion.current = officialVersion;
+    // Only a new registered version counts, not every change of the rest.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [officialVersion]);
 
   const cancelInstall = async () => {
     setInstallState("cancelling");
@@ -1059,6 +1167,11 @@ export function useAppController(bridge: AppBridge) {
     chooseInstallRuntime: setInstallRuntime,
     confirmOfficialInstall,
     installOfficialPackage,
+    startOfficialUpdate,
+    pickOfficialPackage,
+    officialAttention,
+    officialFlow,
+    officialTarget,
     installRuntime,
     installVisit,
     officialBusy,

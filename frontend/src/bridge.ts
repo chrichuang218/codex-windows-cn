@@ -195,6 +195,13 @@ export type OfficialInstallBlock =
   | "unavailable"
   | "other";
 
+/** What was stopped for the switch, by whether Windows reports it running again. */
+export type OfficialRecovery = {
+  restored: string[];
+  /** Not running again, each with what the user can do. */
+  unrestored: string[];
+};
+
 export type OfficialInstallResult =
   | {
       kind: "handedOver";
@@ -202,10 +209,41 @@ export type OfficialInstallResult =
       baseline: string | null;
       target: string;
       message: string;
+      recovery?: OfficialRecovery;
     }
-  | { kind: "blocked"; method: OfficialInstallMethod; block: OfficialInstallBlock; message: string }
+  | {
+      kind: "blocked";
+      method: OfficialInstallMethod;
+      block: OfficialInstallBlock;
+      message: string;
+      recovery?: OfficialRecovery;
+    }
   | { kind: "alreadyCurrent"; version: string; message: string }
   | { kind: "rejected"; message: string };
+
+export type OfficialInstallStep =
+  | "checking"
+  | "preparing"
+  | "waiting"
+  | "closing"
+  | "releasing"
+  | "installing"
+  | "restoring";
+
+/** The administrator install while it runs. */
+export type OfficialInstallProgress = {
+  step: OfficialInstallStep;
+  /**
+   * While ChatGPT is closed: why it waits for the user. `busy`: it works on
+   * something; `window`: it asks something; `stuck`: it cannot be ended.
+   */
+  hold: "busy" | "window" | "stuck" | null;
+  /** The switch has not begun; whether a cancel is in time is its answer. */
+  cancellable: boolean;
+  /** What it does or waits for, one per line. */
+  message: string;
+  cancelling: boolean;
+};
 
 export type LaunchRequest = {
   /** Portable installs only: a concrete managed version. */
@@ -395,6 +433,12 @@ export type AppBridge = {
   cancelOfficialPackage: () => Promise<boolean>;
   /** Hand the verified file to Windows; success is read from the registration afterwards. */
   installOfficialPackage: (method: OfficialInstallMethod, root: string | null) => Promise<OfficialInstallResult>;
+  /** Progress of a running administrator install; null when none runs. */
+  getOfficialInstallProgress: () => Promise<OfficialInstallProgress | null>;
+  /** `true` only if it certainly installs nothing; `false` once the switch began, it then finishes by itself. */
+  cancelOfficialInstall: () => Promise<boolean>;
+  /** Do not wait for ChatGPT's work or its question any longer; only for the running update. */
+  interruptOfficialApp: () => Promise<boolean>;
   openOfficialPackageFolder: (root: string | null) => Promise<void>;
   onOfficialPackageEvent: (handler: (event: OfficialPackageEvent) => void) => () => void;
   cancelInstall: () => Promise<InstallStart>;
@@ -666,6 +710,27 @@ export const tauriBridge: AppBridge = {
     }
 
     return invoke<OfficialInstallResult>("install_official_package", { method, root });
+  },
+  getOfficialInstallProgress: () => {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return Promise.resolve(null);
+    }
+
+    return invoke<OfficialInstallProgress | null>("official_install_progress");
+  },
+  cancelOfficialInstall: () => {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return Promise.resolve(false);
+    }
+
+    return invoke<boolean>("cancel_official_install");
+  },
+  interruptOfficialApp: () => {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return Promise.resolve(false);
+    }
+
+    return invoke<boolean>("interrupt_official_app");
   },
   openOfficialPackageFolder: (root) => {
     if (!("__TAURI_INTERNALS__" in window)) {

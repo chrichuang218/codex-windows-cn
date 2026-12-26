@@ -6,8 +6,9 @@
 //! The check against real Microsoft files is `real_package_files_verify_only`
 //! at the bottom (Windows, ignored by default, never deploys).
 use codex_windows_cn::official_install::{
-    cached_status, forget_installed, install, prepare, verified_copy, ElevatedDeploy,
+    cached_status, forget_installed, install, prepare, verified_copy, DeployReport, ElevatedDeploy,
     InstallResult, PackageEnv, PackageEvent, PackageEventKind, PackagePhase, PackageSource,
+    Recovery,
 };
 use codex_windows_cn::official_package::{
     self as pkg, Expectation, InstallBlock, InstallMethod, Rejection, SignatureCheck, SignerInfo,
@@ -23,6 +24,7 @@ use std::sync::Arc;
 
 const OLD: &str = "26.1215.4371.0";
 const NEW: &str = "26.1215.5372.0";
+const NEWER: &str = "26.1218.6710.0";
 const X64: &[&str] = &["x64", "neutral"];
 
 // -- Synthetic packages ------------------------------------------------------
@@ -163,6 +165,10 @@ struct FakeEnv {
     registered_reads: Cell<usize>,
     /// Error chain the download fails with, worded like the real client's.
     download_error: Option<String>,
+    /// Assistant folder cleaned up while the download runs, as the window
+    /// does when Windows reports a version installed from somewhere else.
+    cleanup_during_download: Option<PathBuf>,
+    cleaned: RefCell<Vec<PathBuf>>,
 }
 
 impl FakeEnv {
@@ -177,16 +183,15 @@ impl FakeEnv {
             app_installer: true,
             can_elevate: false,
             launch: Ok(()),
-            elevated: Ok(ElevatedDeploy::Finished {
-                code: 0,
-                text: String::new(),
-            }),
+            elevated: Ok(ElevatedDeploy::Finished(DeployReport::windows(0, ""))),
             launched: RefCell::new(Vec::new()),
             deployed: RefCell::new(Vec::new()),
             cancel_on_progress: None,
             cancel_before_save: None,
             registered_reads: Cell::new(0),
             download_error: None,
+            cleanup_during_download: None,
+            cleaned: RefCell::new(Vec::new()),
         }
     }
 
@@ -248,6 +253,9 @@ impl PackageEnv for FakeEnv {
             served.version
         ));
         write_package(&path, &served);
+        if let Some(root) = &self.cleanup_during_download {
+            *self.cleaned.borrow_mut() = forget_installed(root, self);
+        }
         let size = std::fs::metadata(&path)?.len();
         progress(size / 2, Some(size))?;
         if let Some(cancel) = &self.cancel_on_progress {
@@ -277,6 +285,46 @@ impl PackageEnv for FakeEnv {
 
 // -- Helpers -----------------------------------------------------------------
 
+/// Names in `dir`, sorted; none if it does not exist.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Volume, file number and number of names. Two paths are the same file, not
+/// two copies, only when volume and file number are equal.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> (u64, u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    (meta.dev(), meta.ino(), meta.nlink())
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> (u64, u64, u64) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let file = File::open(path).unwrap();
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.unwrap();
+    (
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        u64::from(info.nNumberOfLinks),
+    )
+}
+
 struct TestRoot(PathBuf);
 
 impl TestRoot {
@@ -295,16 +343,39 @@ impl TestRoot {
         &self.0
     }
     fn cache_entries(&self) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(pkg::cache_dir(&self.0))
-            .map(|entries| {
-                entries
-                    .filter_map(|entry| entry.ok())
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .collect()
+        names_in(&pkg::cache_dir(&self.0))
+    }
+    /// Staging folders in the package folder, with the files they hold.
+    fn staging_files(&self) -> Vec<PathBuf> {
+        self.cache_entries()
+            .into_iter()
+            .filter(|name| name.starts_with(".staging-"))
+            .flat_map(|name| {
+                let dir = pkg::cache_dir(&self.0).join(name);
+                std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "msix"))
+                    .collect::<Vec<_>>()
             })
-            .unwrap_or_default();
-        names.sort();
-        names
+            .collect()
+    }
+    /// Name of the one staging folder a save leaves. It holds the assistant's
+    /// marker and the first name of `saved`, nothing else. That name is a
+    /// hard link: the same file, never a second copy on the disk.
+    fn staging_linked_to(&self, saved: &Path) -> String {
+        let first = self.staging_files();
+        assert_eq!(first.len(), 1, "{:?}", self.cache_entries());
+        let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        let dir = first[0].parent().unwrap();
+        assert_eq!(
+            names_in(dir),
+            vec![".codex-windows-cn-staging".to_string(), name(&first[0])]
+        );
+        let identity = file_identity(saved);
+        assert_eq!(file_identity(&first[0]), identity);
+        assert_eq!(identity.2, 2, "exactly the saved and the first name");
+        name(dir)
     }
 }
 
@@ -351,15 +422,30 @@ fn first_install_downloads_and_verifies_without_installing() {
     assert_eq!(package.sha256.len(), 64);
     assert_eq!(event.registered_version, None);
     assert!(event.app_installer);
-    assert_eq!(
-        root.cache_entries(),
-        vec![canonical(NEW), format!("{}.verified.json", canonical(NEW))]
-    );
+    let saved = PathBuf::from(&package.path);
+    let entries = vec![
+        root.staging_linked_to(&saved),
+        canonical(NEW),
+        receipt_name(&canonical(NEW)),
+    ];
+    assert_eq!(root.cache_entries(), entries);
     assert!(
         events.iter().any(|e| e.done.is_some()),
         "download progress was published"
     );
     assert!(env.launched.borrow().is_empty() && env.deployed.borrow().is_empty());
+
+    // Nothing goes while Windows has no version; then everything does,
+    // including the package folder itself.
+    assert!(forget_installed(root.path(), &env).is_empty());
+    assert_eq!(root.cache_entries(), entries);
+    env.set_registered(Some(NEW));
+    forget_installed(root.path(), &env);
+    assert!(
+        !pkg::cache_dir(root.path()).exists(),
+        "{:?}",
+        root.cache_entries()
+    );
 }
 
 /// The step after a passed check is shown as saving, not as still verifying,
@@ -457,6 +543,9 @@ fn a_cached_file_changed_after_verification_is_replaced() {
     // and the fresh copy takes the next free name.
     assert_ne!(again.path, first.path);
     assert!(Path::new(&first.path).exists());
+    // Its first name went; the one left belongs to the fresh copy.
+    assert_eq!(file_identity(Path::new(&first.path)).2, 1);
+    root.staging_linked_to(Path::new(&again.path));
     assert_eq!(
         pkg::find_ready(root.path(), Some(OLD)).unwrap().path,
         PathBuf::from(&again.path)
@@ -826,15 +915,25 @@ fn cancelled_or_blocked_app_installer_keeps_the_file_for_another_try() {
         (0x800704C7, InstallBlock::Cancelled),
         (0x80073D1E, InstallBlock::Policy),
         (0x800704EC, InstallBlock::Policy),
+        // App Installer not registered for the file type (the 0x80270254 the
+        // earlier activation got, or no shell association): never success.
+        (0x80270254, InstallBlock::Unavailable),
+        (0x80070483, InstallBlock::Unavailable),
     ] {
         let mut env = FakeEnv::new(Some(OLD), spec(NEW));
         env.launch = Err(code);
         let root = ready_root("blocked", &env);
         let result = install(root.path(), InstallMethod::AppInstaller, &env);
         assert!(
-            matches!(result, InstallResult::Blocked { block: b, .. } if b == block),
+            matches!(&result, InstallResult::Blocked { block: b, .. } if *b == block),
             "{result:?}"
         );
+        if block == InstallBlock::Unavailable {
+            let InstallResult::Blocked { message, .. } = &result else {
+                unreachable!()
+            };
+            assert!(message.contains(&format!("0x{code:08X}")), "{message}");
+        }
         assert!(pkg::find_ready(root.path(), Some(OLD)).is_some());
     }
 }
@@ -886,24 +985,19 @@ fn administrator_install_outcomes() {
             Some(InstallBlock::Cancelled),
         ),
         (
-            Ok(ElevatedDeploy::Finished {
-                code: 0x80073D02,
-                text: String::new(),
-            }),
+            Ok(ElevatedDeploy::Finished(DeployReport::windows(
+                0x80073D02, "",
+            ))),
             Some(InstallBlock::InUse),
         ),
         (
-            Ok(ElevatedDeploy::Finished {
-                code: 0x80073CFF,
-                text: String::new(),
-            }),
+            Ok(ElevatedDeploy::Finished(DeployReport::windows(
+                0x80073CFF, "",
+            ))),
             Some(InstallBlock::Policy),
         ),
         (
-            Ok(ElevatedDeploy::Finished {
-                code: 0,
-                text: String::new(),
-            }),
+            Ok(ElevatedDeploy::Finished(DeployReport::windows(0, ""))),
             None,
         ),
     ];
@@ -920,6 +1014,103 @@ fn administrator_install_outcomes() {
         }
         assert_eq!(env.deployed.borrow().len(), 1);
     }
+}
+
+#[test]
+fn administrator_install_reports_the_programs_windows_waited_on() {
+    let in_use = "Windows 提示旧版仍有程序在运行（0x80073D02）……\n· 浏览器扩展连接 extension-host.exe（CodexChromeNativeHost，由 ego.exe 启动）";
+    let cases = [
+        (
+            DeployReport {
+                in_use: Some(format!("已取消等待，没有安装。{in_use}")),
+                cancelled: true,
+                ..DeployReport::windows(0x80073D02, "need to be closed")
+            },
+            InstallBlock::Cancelled,
+            "已取消等待",
+        ),
+        (
+            DeployReport {
+                in_use: Some(in_use.to_string()),
+                ..DeployReport::windows(0x80073D02, "need to be closed")
+            },
+            InstallBlock::InUse,
+            "ego.exe",
+        ),
+        // An older helper without the details still never blames ChatGPT.
+        (
+            DeployReport::windows(0x80073D02, ""),
+            InstallBlock::InUse,
+            "0x80073D02",
+        ),
+    ];
+    for (report, expected, text) in cases {
+        let mut env = FakeEnv::new(Some(OLD), spec(NEW));
+        env.can_elevate = true;
+        env.elevated = Ok(ElevatedDeploy::Finished(report));
+        let root = ready_root("elevated-in-use", &env);
+        let result = install(root.path(), InstallMethod::Elevated, &env);
+        let InstallResult::Blocked { block, message, .. } = &result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(*block, expected);
+        assert!(message.contains(text), "{message}");
+        assert!(!message.contains("ChatGPT 正在运行"), "{message}");
+        // The verified file stays for the next try.
+        assert!(pkg::find_ready(root.path(), Some(OLD)).is_some());
+    }
+}
+
+#[test]
+fn what_was_stopped_for_the_update_is_passed_on_whatever_the_result() {
+    let recovery = Recovery {
+        restored: vec!["ego.exe 的扩展连接".into()],
+        unrestored: vec!["沙箱服务还没有恢复运行（拒绝访问）".into()],
+    };
+    for (code, in_use) in [
+        (0, None),
+        (0x80073CFF, None),
+        (0x80073D02, Some("仍在运行".to_string())),
+    ] {
+        let mut env = FakeEnv::new(Some(OLD), spec(NEW));
+        env.can_elevate = true;
+        env.elevated = Ok(ElevatedDeploy::Finished(DeployReport {
+            in_use,
+            recovery: recovery.clone(),
+            ..DeployReport::windows(code, "")
+        }));
+        let root = ready_root("elevated-recovery", &env);
+        match install(root.path(), InstallMethod::Elevated, &env) {
+            InstallResult::HandedOver {
+                recovery: passed, ..
+            } => {
+                assert_eq!(code, 0);
+                assert_eq!(passed, recovery);
+            }
+            InstallResult::Blocked {
+                recovery: passed, ..
+            } => {
+                assert_ne!(code, 0);
+                assert_eq!(passed, recovery);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // The helper's own summary keeps both lists on the way to the window.
+    let report = DeployReport::from(codex_windows_cn::package_in_use::Outcome {
+        restored: vec!["沙箱服务".into()],
+        ..Default::default()
+    });
+    let json = serde_json::to_string(&report).unwrap();
+    let read: DeployReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(read, report);
+    assert_eq!(read.recovery.restored, ["沙箱服务"]);
+}
+
+#[test]
+fn deploy_reports_from_an_older_helper_still_read() {
+    let report: DeployReport = serde_json::from_str(r#"{"code":2147958018,"text":"x"}"#).unwrap();
+    assert_eq!(report, DeployReport::windows(0x80073D02, "x"));
 }
 
 #[test]
@@ -943,7 +1134,8 @@ fn the_elevated_copy_must_match_the_verified_file() {
         &FakeTrust(Trust::Good),
     )
     .unwrap();
-    assert!(copy.starts_with(admin.path()));
+    assert!(copy.path.starts_with(admin.path()));
+    assert_eq!(copy.version, NEW);
     let wrong = verified_copy(
         &path,
         other.path(),
@@ -981,9 +1173,117 @@ fn after_windows_reports_the_new_version_only_the_assistants_package_goes() {
     assert!(pkg::find_ready(root.path(), Some(OLD)).is_some());
 
     env.set_registered(Some(NEW));
+    let ready = pkg::find_ready(root.path(), None).unwrap().path;
     let removed = forget_installed(root.path(), &env);
-    assert_eq!(removed.len(), 2, "{removed:?}");
+    assert!(removed.contains(&ready), "{removed:?}");
     assert_eq!(root.cache_entries(), vec!["IT 说明.txt".to_string()]);
+}
+
+/// Windows can hold the deletion of a freshly downloaded package for minutes
+/// (ADR 0005). So the first name of a saved package is not deleted while the
+/// user waits for "ready", nor while the package may still be installed.
+#[test]
+fn the_first_name_of_a_saved_package_goes_with_a_later_cleanup() {
+    let env = FakeEnv::new(Some(OLD), spec(NEW));
+    let root = ready_root("first-name", &env);
+    let saved = pkg::find_ready(root.path(), Some(OLD)).unwrap();
+    root.staging_linked_to(&saved.path);
+    let first = root.staging_files();
+
+    // Preparing again reuses the package; a registration below it changes
+    // nothing either.
+    assert_eq!(download(&root, &env).kind, PackageEventKind::Ready);
+    assert!(pkg::prune_installed(root.path(), OLD).is_empty());
+    assert_eq!(root.staging_files(), first);
+    assert!(saved.path.is_file());
+
+    // The next package replaces it, together with its first name.
+    let env = FakeEnv::new(Some(NEW), spec(NEWER));
+    let event = download(&root, &env);
+    assert_eq!(event.kind, PackageEventKind::Ready, "{}", event.message);
+    assert!(!saved.path.exists() && !first[0].exists());
+    root.staging_linked_to(Path::new(&event.package.unwrap().path));
+
+    // Installed: nothing stays.
+    env.set_registered(Some(NEWER));
+    forget_installed(root.path(), &env);
+    assert!(
+        root.cache_entries().is_empty(),
+        "{:?}",
+        root.cache_entries()
+    );
+}
+
+/// ChatGPT was updated from somewhere else to a build below the one being
+/// downloaded. The window follows and cleans up while the download runs:
+/// what Windows has now goes, the running job keeps its folder.
+#[test]
+fn a_cleanup_during_a_download_leaves_the_running_job_alone() {
+    let env = FakeEnv::new(Some(OLD), spec(NEW));
+    let root = ready_root("cleanup-during-download", &env);
+    let saved = pkg::find_ready(root.path(), Some(OLD)).unwrap().path;
+    let first = root.staging_files();
+
+    let mut env = FakeEnv::new(Some(NEW), spec(NEWER));
+    env.cleanup_during_download = Some(root.path().to_path_buf());
+    let event = download(&root, &env);
+
+    let cleaned = env.cleaned.borrow();
+    assert!(cleaned.contains(&saved), "{cleaned:?}");
+    assert!(
+        cleaned.iter().any(|dir| first[0].parent() == Some(dir)),
+        "{cleaned:?}"
+    );
+    assert_eq!(event.kind, PackageEventKind::Ready, "{}", event.message);
+    let package = event.package.unwrap();
+    assert_eq!(package.version, NEWER);
+    assert_eq!(
+        root.cache_entries(),
+        vec![
+            root.staging_linked_to(Path::new(&package.path)),
+            canonical(NEWER),
+            receipt_name(&canonical(NEWER)),
+        ]
+    );
+}
+
+/// App Installer may still read the package when Windows already reports the
+/// new version. Both names stay with the receipt then, whichever of them is
+/// being read, so that the next cleanup can still take all of it.
+#[cfg(windows)]
+#[test]
+fn a_package_still_being_read_stays_whole_until_the_next_cleanup() {
+    let env = FakeEnv::new(Some(OLD), spec(NEW));
+    let root = ready_root("still-read", &env);
+    let saved = pkg::find_ready(root.path(), Some(OLD)).unwrap().path;
+    let before = root.cache_entries();
+    env.set_registered(Some(NEW));
+
+    let sharing_everything = std::fs::File::open(&saved).unwrap();
+    for name in [&saved, &root.staging_files()[0]] {
+        let _reader = pkg::open_locked(name).unwrap();
+        assert_eq!(
+            forget_installed(root.path(), &env),
+            Vec::<PathBuf>::new(),
+            "read through {}",
+            name.display()
+        );
+        assert_eq!(root.cache_entries(), before);
+        root.staging_linked_to(&saved);
+    }
+    // A reader that would even allow the deletion still keeps the package.
+    assert_eq!(forget_installed(root.path(), &env), Vec::<PathBuf>::new());
+    assert_eq!(pkg::prune(root.path(), None), Vec::<PathBuf>::new());
+    assert_eq!(root.cache_entries(), before);
+
+    drop(sharing_everything);
+    let removed = forget_installed(root.path(), &env);
+    assert!(removed.contains(&saved), "{removed:?}");
+    assert!(
+        root.cache_entries().is_empty(),
+        "{:?}",
+        root.cache_entries()
+    );
 }
 
 // -- What the user reads when something fails ----------------------------------
@@ -1144,8 +1444,13 @@ fn a_local_file_picked_from_the_folder_itself_stays() {
     // Picking it again replaces only the assistant's own copy.
     let again = local(&root, &theirs, &env);
     assert_eq!(again.kind, PackageEventKind::Ready, "{}", again.message);
-    assert_eq!(again.package.unwrap().path, event.package.unwrap().path);
-    assert_eq!(root.cache_entries().len(), 3, "{:?}", root.cache_entries());
+    let ours = PathBuf::from(again.package.unwrap().path);
+    assert_eq!(ours, PathBuf::from(event.package.unwrap().path));
+    // Theirs, ours, our receipt and one staging folder. The pick was copied:
+    // our names never point to the user's file.
+    assert_eq!(root.cache_entries().len(), 4, "{:?}", root.cache_entries());
+    root.staging_linked_to(&ours);
+    assert_eq!(file_identity(&theirs).2, 1);
     assert_eq!(std::fs::read(&theirs).unwrap(), before);
 }
 

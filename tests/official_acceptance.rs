@@ -43,6 +43,9 @@ use std::time::{Duration, Instant};
 const DEFAULT_BASELINE: &str = "26.1215.4371.0";
 /// The cancel test stops the transfer once this much has arrived.
 const CANCEL_AFTER: u64 = 8 * 1024 * 1024;
+/// Saving a verified download names the file and writes its receipt. Before
+/// it stopped waiting for a deletion, Windows took 3.5 to 5 minutes for it.
+const SAVE_LIMIT: Duration = Duration::from_secs(10);
 
 // -- Settings ------------------------------------------------------------------
 
@@ -109,8 +112,14 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        // Can take minutes right after a download; the time shows whether
+        // Windows held the deletion in this run.
+        let started = Instant::now();
         match std::fs::remove_dir_all(&self.0) {
-            Ok(()) => println!("已删除临时文件夹"),
+            Ok(()) => println!(
+                "已删除临时文件夹，用时 {:.1}s",
+                started.elapsed().as_secs_f64()
+            ),
             Err(cause) => println!(
                 "临时文件夹未能删除（{cause}），请手动删除：{}",
                 self.0.display()
@@ -406,13 +415,12 @@ fn simulated_update_with_the_real_package() {
     );
     assert!(!receipt_of(&it_copy).exists(), "IT 原件旁不应出现校验记录");
     assert_eq!(sha256(&it_copy), source_sha, "IT 原件不得改动");
-    assert!(
-        !entries(&cache)
-            .iter()
-            .any(|name| name.starts_with(".staging-")),
-        "{:?}",
-        entries(&cache)
-    );
+    // At most the staging folder of this package, with its first name.
+    let staging = entries(&cache)
+        .iter()
+        .filter(|name| name.starts_with(".staging-"))
+        .count();
+    assert!(staging <= 1, "{:?}", entries(&cache));
     assert_eq!(windows.downloads.get(), 0);
     assert!(windows.handed_over.borrow().is_empty());
     step(
@@ -469,6 +477,11 @@ fn simulated_update_with_the_real_package() {
     windows.set_registered(&identity.version);
     assert!(cached_status(root, &windows).is_none());
     let mut removed = forget_installed(root, &windows);
+    removed.retain(|path| {
+        !path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(".staging-"))
+    });
     removed.sort();
     let mut expected = vec![stored.clone(), receipt_of(&stored)];
     expected.sort();
@@ -529,7 +542,15 @@ fn microsoft_download_against_the_simulated_baseline() {
     let windows = SimulatedWindows::new(&baseline, true);
     let started = Instant::now();
 
-    let event = windows.prepare(root, &PackageSource::Download, &mut reporter(started));
+    let mut saving = None;
+    let mut report = reporter(started);
+    let event = windows.prepare(root, &PackageSource::Download, &mut |event| {
+        if event.phase == Some(PackagePhase::Saving) {
+            saving = Some(Instant::now());
+        }
+        report(event);
+    });
+    let saved_in = saving.map(|since| since.elapsed());
     println!(
         "微软返回：{:?}，用时 {:.1}s",
         windows.answers.borrow(),
@@ -548,6 +569,9 @@ fn microsoft_download_against_the_simulated_baseline() {
     assert!(stored.starts_with(root), "{}", stored.display());
     assert!(pkg::is_newer(&package.version, &baseline));
     assert_eq!(windows.downloads.get(), 1);
+    let saved_in = saved_in.expect("应经过保存阶段");
+    println!("保存用时 {:.1}s", saved_in.as_secs_f64());
+    assert!(saved_in < SAVE_LIMIT, "保存用了 {saved_in:?}");
     let receipt = read_receipt(&stored);
     assert_eq!(receipt["owner"], "codex-windows-cn");
     assert_eq!(receipt["publisher"], PUBLISHER);

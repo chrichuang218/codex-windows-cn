@@ -568,7 +568,7 @@ fn running_version_processes(versions_root: &Path) -> impl Iterator<Item = (u32,
     })
 }
 
-fn main_windows(pids: &HashSet<u32>) -> Vec<windows::Win32::Foundation::HWND> {
+pub(crate) fn main_windows(pids: &HashSet<u32>) -> Vec<windows::Win32::Foundation::HWND> {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
@@ -620,7 +620,7 @@ fn focus_window(pids: &HashSet<u32>) -> bool {
 }
 
 // A close-to-tray preference or an unsaved-work prompt must be respected.
-fn request_exit(pids: &HashSet<u32>) -> Result<()> {
+pub(crate) fn request_exit(pids: &HashSet<u32>) -> Result<()> {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
     let windows = main_windows(pids);

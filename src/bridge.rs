@@ -189,7 +189,7 @@ pub fn official_setup_options(
 }
 
 pub const OFFICIAL_NOT_REGISTERED: &str =
-    "未检测到 Windows 中的官方安装。请先在助手中下载安装（或交给 IT 安装），完成后回到助手点“重新检测”。";
+    "未检测到 Windows 中的官方安装。请先在助手中下载安装（或交给 IT 安装），完成后回到助手，会自动重新检测。";
 
 /// `message` carries entry points that were kept for another installation or
 /// could not be created, so nothing unfinished is shown as created.
@@ -619,7 +619,7 @@ pub fn official_update_result(outcome: updater::OfficialUpdateOutcome) -> Offici
         O::Pending { version } => (
             false,
             format!(
-                "Windows 中仍是 {version}，安装还没有生效：可能已取消、仍在进行或被策略阻止。完成后点“重新检测”。"
+                "Windows 中仍是 {version}，安装还没有生效：可能已取消、仍在进行或被策略阻止。完成后这里会自动更新。"
             ),
         ),
         O::Missing => (false, proxy::OFFICIAL_MISSING.into()),

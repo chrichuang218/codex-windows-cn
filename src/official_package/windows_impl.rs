@@ -1,31 +1,23 @@
 //! Windows side of official package handling: WinVerifyTrust, App Installer,
 //! the package manager and the account checks for the elevated helper.
 use super::{declares_application, file_uri, SignatureCheck, SignerInfo};
+use crate::winrt::Apartment;
 use anyhow::{bail, Context, Result};
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Foundation::Collections::IIterable;
+use windows::Foundation::{AsyncStatus, IAsyncOperationWithProgress, Uri};
+use windows::Management::Deployment::{
+    DeploymentOptions, DeploymentProgress, DeploymentResult, PackageManager,
+};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HANDLE, HLOCAL, HWND};
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
 const APP_INSTALLER_FAMILY: &str = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe";
 const APP_INSTALLER_APP_ID: &str = "App";
 const APP_INSTALLER_AUMID: &str = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!App";
-
-struct Apartment;
-impl Apartment {
-    fn enter() -> windows::core::Result<Self> {
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-        Ok(Self)
-    }
-}
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe { RoUninitialize() }
-    }
-}
 
 /// Package architectures this computer can run, most preferred first.
 pub fn platform_architectures() -> &'static [&'static str] {
@@ -252,10 +244,10 @@ impl EncodeWideNul for std::ffi::OsStr {
     }
 }
 
-/// App Installer is registered and healthy for this user, and its manifest
-/// declares the entry [`launch_app_installer`] activates. Read-only.
+/// App Installer is registered and healthy for this user, its manifest
+/// declares the entry [`launch_app_installer`] opens files with, and the
+/// shell has that entry's file type registration for `.msix`. Read-only.
 pub fn app_installer_available() -> Result<bool> {
-    use windows::Management::Deployment::PackageManager;
     let _apartment = Apartment::enter()?;
     let packages = PackageManager::new()?.FindPackagesByUserSecurityIdPackageFamilyName(
         &HSTRING::new(),
@@ -272,28 +264,448 @@ pub fn app_installer_available() -> Result<bool> {
     let dir = std::path::PathBuf::from(package.InstalledLocation()?.Path()?.to_os_string());
     let manifest = std::fs::read_to_string(dir.join("AppxManifest.xml"))
         .context("无法读取应用安装程序的清单")?;
-    Ok(declares_application(&manifest, APP_INSTALLER_APP_ID))
+    Ok(declares_application(&manifest, APP_INSTALLER_APP_ID)
+        && app_installer_handler(".msix").is_some())
 }
 
-/// Open the file in App Installer, which shows the publisher and version
-/// and installs only after the user confirms there. Returns once its
-/// window is up; the outcome is read from the registration afterwards.
-pub fn launch_app_installer(path: &Path) -> windows::core::Result<u32> {
+/// How the shell opens a package file with App Installer: the ProgID App
+/// Installer registered for the file type and the verb to use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppInstallerHandler {
+    pub prog_id: String,
+    pub verb: String,
+}
+
+/// App Installer's own registration for `extension` (`.msix`, `.msixbundle`):
+/// among the ProgIDs registered for the extension, the one whose application
+/// is App Installer. The user's default program for the extension does not
+/// matter, so the file never goes to another handler. Read-only.
+pub fn app_installer_handler(extension: &str) -> Option<AppInstallerHandler> {
+    let mut candidates = registry_value_names(&format!(r"{extension}\OpenWithProgids"));
+    if let Some(default) = registry_string(extension, None).filter(|value| !value.is_empty()) {
+        candidates.insert(0, default);
+    }
+    let prog_id = candidates.into_iter().find(|prog_id| {
+        registry_string(&format!(r"{prog_id}\Application"), Some("AppUserModelID"))
+            .is_some_and(|aumid| aumid.eq_ignore_ascii_case(APP_INSTALLER_AUMID))
+    })?;
+    let shell = format!(r"{prog_id}\Shell");
+    let default_verb = registry_string(&shell, None);
+    let verb = super::app_installer_verb(default_verb.as_deref(), &registry_subkeys(&shell))?;
+    Some(AppInstallerHandler { prog_id, verb })
+}
+
+fn wide_nul(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// A string value under HKEY_CLASSES_ROOT; `None` reads the key's default.
+fn registry_string(subkey: &str, value: Option<&str>) -> Option<String> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_SZ};
+    let subkey = wide_nul(subkey);
+    let value = value.map(wide_nul);
+    let value_ptr = value
+        .as_ref()
+        .map_or(PCWSTR::null(), |value| PCWSTR(value.as_ptr()));
+    unsafe {
+        let mut size = 0u32;
+        RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            PCWSTR(subkey.as_ptr()),
+            value_ptr,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+        let mut buf = vec![0u16; (size as usize).div_ceil(2).max(1)];
+        let mut size = (buf.len() * 2) as u32;
+        RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            PCWSTR(subkey.as_ptr()),
+            value_ptr,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+/// Names of the values (or, with `keys`, the subkeys) of a key under
+/// HKEY_CLASSES_ROOT; empty when the key does not exist.
+fn registry_names(subkey: &str, keys: bool) -> Vec<String> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ,
+    };
+    let subkey = wide_nul(subkey);
+    let mut names = Vec::new();
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CLASSES_ROOT,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut key,
+        )
+        .is_err()
+        {
+            return names;
+        }
+        // Value and key names are at most 16383 characters.
+        let mut buf = vec![0u16; 16384];
+        for index in 0.. {
+            let mut len = buf.len() as u32;
+            let status = if keys {
+                RegEnumKeyExW(
+                    key,
+                    index,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                    None,
+                    PWSTR::null(),
+                    None,
+                    None,
+                )
+            } else {
+                RegEnumValueW(
+                    key,
+                    index,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if status.is_err() {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&buf[..len as usize]));
+        }
+        let _ = RegCloseKey(key);
+    }
+    names
+}
+
+fn registry_value_names(subkey: &str) -> Vec<String> {
+    registry_names(subkey, false)
+}
+
+fn registry_subkeys(subkey: &str) -> Vec<String> {
+    registry_names(subkey, true)
+}
+
+/// Open the file with App Installer exactly as the shell opens it on a
+/// double-click, through App Installer's own file type registration. App
+/// Installer shows the publisher and version and installs only after the
+/// user confirms there; the outcome is read from the registration later.
+///
+/// `IApplicationActivationManager::ActivateForFile` is not used: called
+/// directly with the `open` verb (v0.1.25) it failed with `0x80270254`
+/// (E_APPLICATION_NOT_REGISTERED) against App Installer 1.30, while the
+/// shell's default open of the same file (`Invoke-Item`) showed the
+/// confirmation page. `ActivateForFile` with `Install` was not tried.
+pub fn launch_app_installer(path: &Path) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::ERROR_NO_ASSOCIATION;
+    let extension = path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let handler = app_installer_handler(&extension)
+        .ok_or_else(|| windows::core::Error::from(ERROR_NO_ASSOCIATION.to_hresult()))?;
+    let file = HSTRING::from(path.as_os_str());
+    // The shell may hand the file to a COM handler; it gets the apartment
+    // ShellExecuteEx documents, on a thread of its own.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| shell_open(&file, &handler))
+            .join()
+            .unwrap_or_else(|_| {
+                Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_FAIL,
+                ))
+            })
+    })
+}
+
+fn shell_open(file: &HSTRING, handler: &AppInstallerHandler) -> windows::core::Result<()> {
     use windows::Win32::System::Com::{
-        CoAllowSetForegroundWindow, CoCreateInstance, CLSCTX_LOCAL_SERVER,
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
     use windows::Win32::UI::Shell::{
-        ApplicationActivationManager, IApplicationActivationManager, IShellItem, IShellItemArray,
-        SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem,
+        ShellExecuteExW, SEE_MASK_CLASSNAME, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+        SHELLEXECUTEINFOW,
     };
-    let _apartment = Apartment::enter()?;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let class = HSTRING::from(&handler.prog_id);
+    let verb = HSTRING::from(&handler.verb);
     unsafe {
-        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
-        let items: IShellItemArray = SHCreateShellItemArrayFromShellItem(&item)?;
-        let manager: IApplicationActivationManager =
-            CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
-        let _ = CoAllowSetForegroundWindow(&manager, None);
-        manager.ActivateForFile(&HSTRING::from(APP_INSTALLER_AUMID), &items, w!("open"))
+        let initialized =
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            // The class names App Installer's ProgID, whatever the user's
+            // default program for the extension is. Errors are reported by
+            // the assistant, not by a shell dialog.
+            fMask: SEE_MASK_CLASSNAME | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpClass: PCWSTR(class.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let result = ShellExecuteExW(&mut info);
+        if initialized {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+/// Every process in this Windows session, with the package identity of
+/// those that have one, for telling which programs keep a package in use.
+pub fn session_processes() -> Vec<crate::package_in_use::ProcessInfo> {
+    list_processes(false)
+}
+
+/// The same for all sessions, for what a Windows service started.
+pub fn all_processes() -> Vec<crate::package_in_use::ProcessInfo> {
+    list_processes(true)
+}
+
+fn list_processes(all_sessions: bool) -> Vec<crate::package_in_use::ProcessInfo> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut processes = Vec::new();
+    unsafe {
+        let mut session = 0;
+        if ProcessIdToSessionId(std::process::id(), &mut session).is_err() {
+            return processes;
+        }
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return processes;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            let pid = entry.th32ProcessID;
+            let mut other = 0;
+            let wanted =
+                all_sessions || (ProcessIdToSessionId(pid, &mut other).is_ok() && other == session);
+            if pid != 0 && wanted {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let mut info = crate::package_in_use::ProcessInfo {
+                    pid,
+                    parent: entry.th32ParentProcessID,
+                    image: String::from_utf16_lossy(&entry.szExeFile[..end]),
+                    path: String::new(),
+                    created: 0,
+                    app: None,
+                };
+                if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    (info.created, info.path, info.app) = process_details(handle);
+                    let _ = CloseHandle(handle);
+                }
+                processes.push(info);
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    processes
+}
+
+/// Creation time, image path and application user model ID of an open
+/// process, as far as Windows tells them.
+unsafe fn process_details(process: HANDLE) -> (u64, String, Option<String>) {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    let created = match GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user)
+    {
+        Ok(()) => (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+        Err(_) => 0,
+    };
+    let mut path = [0u16; 1024];
+    let mut size = path.len() as u32;
+    let path = match QueryFullProcessImageNameW(
+        process,
+        PROCESS_NAME_FORMAT(0),
+        PWSTR(path.as_mut_ptr()),
+        &mut size,
+    ) {
+        Ok(()) => String::from_utf16_lossy(&path[..size as usize]),
+        Err(_) => String::new(),
+    };
+    let mut aumid = [0u16; 512];
+    let mut len = aumid.len() as u32;
+    let app = (GetApplicationUserModelId(process, &mut len, PWSTR(aumid.as_mut_ptr())).is_ok()
+        && len > 1)
+        .then(|| String::from_utf16_lossy(&aumid[..len as usize - 1]));
+    (created, path, app)
+}
+
+/// The command line `process` was started with, read only while its ID still
+/// belongs to it. May hold secrets: only for comparing, not for showing.
+pub fn command_line(process: &crate::package_in_use::ProcessInfo) -> Option<String> {
+    use windows::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessCommandLineInformation,
+    };
+    use windows::Win32::Foundation::UNICODE_STRING;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if process.created == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process.pid).ok()?;
+        let line = (|| {
+            let (created, path, _) = process_details(handle);
+            if created != process.created || path != process.path {
+                return None;
+            }
+            let class = ProcessCommandLineInformation;
+            let mut size = 0u32;
+            // Too small on purpose: tells the size.
+            let _ = NtQueryInformationProcess(handle, class, std::ptr::null_mut(), 0, &mut size);
+            if (size as usize) < std::mem::size_of::<UNICODE_STRING>() {
+                return None;
+            }
+            // Of `u64` for the alignment of the structure at its start. The
+            // text it points to follows in the same buffer.
+            let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+            let mut written = 0u32;
+            let status = NtQueryInformationProcess(
+                handle,
+                class,
+                buffer.as_mut_ptr() as *mut c_void,
+                size,
+                &mut written,
+            );
+            if !status.is_ok() {
+                return None;
+            }
+            let text = &*(buffer.as_ptr() as *const UNICODE_STRING);
+            if text.Buffer.is_null() {
+                return None;
+            }
+            let units = std::slice::from_raw_parts(text.Buffer.0, usize::from(text.Length) / 2);
+            Some(String::from_utf16_lossy(units))
+        })();
+        let _ = CloseHandle(handle);
+        line
+    }
+}
+
+/// End one process of the official app that did not end by itself. The
+/// process is opened first and everything it was chosen by is read again from
+/// that handle, so neither a reused process ID nor another account's process
+/// can be hit. A process that is already gone counts as ended.
+pub fn end_official_process(chosen: &crate::package_in_use::ProcessInfo) -> Result<(), String> {
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, TerminateProcess, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+    let refused = |error: windows::core::Error| {
+        format!(
+            "Windows 拒绝了（{}，0x{:08X}）",
+            error.message().trim().trim_end_matches('。'),
+            error.code().0 as u32
+        )
+    };
+    unsafe {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+        let process = match OpenProcess(access, false, chosen.pid) {
+            Ok(process) => process,
+            Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
+            Err(error) => return Err(refused(error)),
+        };
+        let result = (|| {
+            if WaitForSingleObject(process, 0) == WAIT_OBJECT_0 {
+                return Ok(());
+            }
+            let (created, path, app) = process_details(process);
+            let (mut own, mut other) = (0, 0);
+            let same_session = ProcessIdToSessionId(std::process::id(), &mut own).is_ok()
+                && ProcessIdToSessionId(chosen.pid, &mut other).is_ok()
+                && own == other;
+            let same_user = matches!(
+                (user_sid_of(process), user_sid_of(GetCurrentProcess())),
+                (Ok(theirs), Ok(ours)) if theirs == ours
+            );
+            if chosen.created == 0
+                || created != chosen.created
+                || path != chosen.path
+                || app != chosen.app
+                || !crate::package_in_use::is_package_path(&path)
+                || !same_session
+                || !same_user
+            {
+                return Err("无法确认进程仍是当前账户的官方应用".to_string());
+            }
+            TerminateProcess(process, 0).map_err(refused)
+        })();
+        let _ = CloseHandle(process);
+        result
+    }
+}
+
+/// A process this one watches for exit, such as the assistant window that
+/// asked the administrator helper for an install.
+pub struct WatchedProcess(HANDLE);
+
+impl WatchedProcess {
+    pub fn open(pid: u32) -> Option<Self> {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        if pid == 0 {
+            return None;
+        }
+        unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+            .ok()
+            .map(Self)
+    }
+
+    pub fn exited(&self) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for WatchedProcess {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
     }
 }
 
@@ -337,12 +749,18 @@ pub fn can_elevate_same_user() -> bool {
 
 /// String SID of the account running this process.
 pub fn current_user_sid() -> Result<String> {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    user_sid_of(unsafe { GetCurrentProcess() })
+}
+
+/// String SID of the account running `process`.
+fn user_sid_of(process: HANDLE) -> Result<String> {
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::System::Threading::OpenProcessToken;
     unsafe {
         let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
         let mut len = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
         // u64 storage keeps TOKEN_USER suitably aligned.
@@ -372,37 +790,105 @@ pub struct DeployError {
     pub text: String,
 }
 
+/// Unpack the new version next to the installed one without switching to it.
+/// The installed version keeps running and stays registered. Needs
+/// administrator rights. [`deploy`] afterwards finds the files in place, so
+/// the time the old version has to be closed is short.
+pub fn stage(path: &Path) -> Result<(), DeployError> {
+    run_deployment(path, |manager, uri| {
+        manager.StagePackageAsync(uri, None::<&IIterable<Uri>>)
+    })
+}
+
 /// Install or update for this account through Windows' package manager.
 /// No force or development options: a running app, a downgrade or a
 /// blocking policy make Windows refuse, and the refusal is returned. Callers
 /// pass a copy only administrators can change (see [`admin_staging_dir`]).
+/// Safe to call again in the same process, as the helper does after a wait.
 pub fn deploy(path: &Path) -> Result<(), DeployError> {
-    use windows::Foundation::Collections::IIterable;
-    use windows::Foundation::{AsyncStatus, Uri};
-    use windows::Management::Deployment::{DeploymentOptions, PackageManager};
-    let failed = |error: windows::core::Error| DeployError {
+    run_deployment(path, |manager, uri| {
+        manager.AddPackageAsync(uri, None::<&IIterable<Uri>>, DeploymentOptions::None)
+    })
+}
+
+type Deployment = IAsyncOperationWithProgress<DeploymentResult, DeploymentProgress>;
+
+fn run_deployment(
+    path: &Path,
+    start: impl FnOnce(&PackageManager, &Uri) -> windows::core::Result<Deployment>,
+) -> Result<(), DeployError> {
+    let refused = with_package_manager(path, |manager, uri| {
+        let operation = start(manager, uri)?;
+        let result = operation.get()?;
+        if operation.Status()? == AsyncStatus::Completed {
+            return Ok(None);
+        }
+        let code = operation
+            .ErrorCode()
+            .map(|code| code.0 as u32)
+            .unwrap_or(0x8000_4005);
+        let text = result
+            .ErrorText()
+            .map(|text| text.to_string())
+            .unwrap_or_default();
+        Ok(Some(DeployError { code, text }))
+    })
+    .map_err(|error| DeployError {
         code: error.code().0 as u32,
         text: error.message(),
-    };
-    let _apartment = Apartment::enter().map_err(failed)?;
-    let uri = Uri::CreateUri(&HSTRING::from(file_uri(path))).map_err(failed)?;
-    let operation = PackageManager::new()
-        .map_err(failed)?
-        .AddPackageAsync(&uri, None::<&IIterable<Uri>>, DeploymentOptions::None)
-        .map_err(failed)?;
-    let result = operation.get().map_err(failed)?;
-    if operation.Status().map_err(failed)? == AsyncStatus::Completed {
-        return Ok(());
-    }
-    let code = operation
-        .ErrorCode()
-        .map(|code| code.0 as u32)
-        .unwrap_or(0x8000_4005);
-    let text = result
-        .ErrorText()
-        .map(|text| text.to_string())
-        .unwrap_or_default();
-    Err(DeployError { code, text })
+    })?;
+    refused.map_or(Ok(()), Err)
+}
+
+/// What [`check_deploy_bindings`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployBindings {
+    /// The file URI Windows would install from.
+    pub uri: String,
+    /// Versions of the official package registered for this account.
+    pub registered: Vec<String>,
+}
+
+/// Read-only run of what [`deploy`] uses: the same apartment, file URI and
+/// package manager, then this account's registrations of the official
+/// package instead of an installation. Nothing is installed or changed, the
+/// file need not exist and no administrator rights are needed. Called
+/// several times in one process, it goes through the cached activation
+/// factories the elevated helper uses again after a wait.
+pub fn check_deploy_bindings(path: &Path) -> windows::core::Result<DeployBindings> {
+    with_package_manager(path, |manager, uri| {
+        let packages = manager.FindPackagesByUserSecurityIdPackageFamilyName(
+            &HSTRING::new(),
+            &HSTRING::from(format!("{}_{}", super::PACKAGE_NAME, super::PUBLISHER_ID)),
+        )?;
+        let mut registered = Vec::new();
+        let iter = packages.First()?;
+        while iter.HasCurrent()? {
+            let version = iter.Current()?.Id()?.Version()?;
+            registered.push(format!(
+                "{}.{}.{}.{}",
+                version.Major, version.Minor, version.Build, version.Revision
+            ));
+            iter.MoveNext()?;
+        }
+        Ok(DeployBindings {
+            uri: uri.AbsoluteUri()?.to_string(),
+            registered,
+        })
+    })
+}
+
+/// The file URI and the package manager, made the same way for [`deploy`]
+/// and [`check_deploy_bindings`]. Both come from activation factories the
+/// `windows` crate caches for the process (see [`crate::winrt`]).
+fn with_package_manager<R>(
+    path: &Path,
+    use_them: impl FnOnce(&PackageManager, &Uri) -> windows::core::Result<R>,
+) -> windows::core::Result<R> {
+    let _apartment = Apartment::enter()?;
+    let uri = Uri::CreateUri(&HSTRING::from(file_uri(path)))?;
+    let manager = PackageManager::new()?;
+    use_them(&manager, &uri)
 }
 
 /// A new folder directly under ProgramData, created by the elevated

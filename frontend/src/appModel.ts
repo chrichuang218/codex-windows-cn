@@ -70,6 +70,22 @@ export function modeSubtitle(mode: InstallModeDefaults) {
   return "安装到当前用户目录，无需管理员权限";
 }
 
+/** Positive when `left` is the newer version. */
+export function compareDottedVersion(left: string, right: string) {
+  const leftParts = left.split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const rightParts = right.split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const count = Math.max(leftParts.length, rightParts.length);
+
+  for (let index = 0; index < count; index++) {
+    const diff = (leftParts[index] ?? 0) - (rightParts[index] ?? 0);
+    if (diff !== 0) {
+      return diff;
+    }
+  }
+
+  return 0;
+}
+
 export function toPercent(progress: number | null | undefined) {
   if (progress === null || progress === undefined) {
     return null;

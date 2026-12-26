@@ -82,9 +82,9 @@ enum Ending {
     /// write cache when the file is closed.
     Buffered,
     /// Official packages: `sync_all` before closing, like
-    /// `official_package::copy_into`. Measured on Windows, a verified copy
-    /// written this way was renamed into the package folder at once, while
-    /// the same build downloaded without it waited minutes in that rename.
+    /// `official_package::copy_into`, so the bytes that get verified and
+    /// recorded are on disk. It does not prevent the wait described at
+    /// `official_package::place_new`.
     OnDisk,
 }
 

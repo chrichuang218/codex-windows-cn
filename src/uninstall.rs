@@ -445,7 +445,8 @@ mod tests {
     }
 
     /// A package placed the way the assistant does it: staged, then committed
-    /// with its receipt.
+    /// with its receipt. The staging folder stays, with the first name of the
+    /// saved file.
     fn assistant_package(root: &Path) -> PathBuf {
         use crate::official_package as pkg;
         let staging = pkg::new_staging_dir(root).unwrap();
@@ -465,7 +466,7 @@ mod tests {
             bundle: false,
         };
         let stored = pkg::commit(root, &staged, &verified).unwrap();
-        assert!(pkg::remove_staging_dir(&staging));
+        assert!(staged.exists());
         stored.path
     }
 
@@ -488,8 +489,15 @@ mod tests {
         let mut report = CleanupReport::new();
         remove_official_packages(&root, &mut report);
 
-        assert!(!ours.exists() && !receipt.exists());
-        assert!(it_package.exists() && foreign.exists());
+        // The package, its receipt and the staging folder are gone.
+        let mut left: Vec<PathBuf> = std::fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        left.sort();
+        let mut expected = vec![it_package, foreign];
+        expected.sort();
+        assert_eq!(left, expected);
         assert!(report.kept.iter().any(|(path, _)| path == &cache));
         let _ = std::fs::remove_dir_all(&root);
     }

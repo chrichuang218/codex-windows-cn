@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub const PACKAGE_NAME: &str = "OpenAI.Codex";
 /// Store-assigned publisher of the official package; hashes to
@@ -521,6 +522,23 @@ pub fn open_locked(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+/// Open a file that is about to be deleted. Refused while any program has it
+/// open for reading or writing, and nobody else can start reading it until
+/// the returned handle is closed. Windows applies this to the file, not to
+/// one of its names, while deleting one of several hard links can succeed
+/// although the file is being read through another one.
+fn claim_for_removal(path: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        options.share_mode(FILE_SHARE_DELETE);
+    }
+    options.open(path)
+}
+
 pub fn sha256_of(file: &File) -> std::io::Result<String> {
     let mut reader = file;
     reader.seek(SeekFrom::Start(0))?;
@@ -675,24 +693,28 @@ fn owned_packages(cache: &Path) -> Vec<Owned> {
         .collect()
 }
 
-fn same_bytes(path: &Path, size: u64, sha256: &str) -> bool {
-    plain_file_len(path) == Some(size)
-        && File::open(path)
-            .and_then(|file| sha256_of(&file))
-            .is_ok_and(|actual| actual.eq_ignore_ascii_case(sha256))
-}
-
 /// Delete one package the assistant placed, then its receipt. A file whose
 /// bytes changed since is no longer treated as the assistant's: it stays and
-/// only the receipt goes, so it is never offered again. A file that cannot be
-/// deleted right now (in use) keeps its receipt for a later attempt.
+/// only the receipt goes, so it is never offered again. A file some program
+/// still has open, or that cannot be read or deleted right now, stays whole
+/// with its receipt for a later attempt.
 fn remove_owned(owned: &Owned, removed: &mut Vec<PathBuf>) {
     let package = &owned.package;
-    if same_bytes(&package.path, package.size, &package.sha256) {
-        if std::fs::remove_file(&package.path).is_err() {
+    if plain_file_len(&package.path) == Some(package.size) {
+        // Held until the name is gone, so the bytes compared are the bytes
+        // deleted.
+        let Ok(file) = claim_for_removal(&package.path) else {
             return;
+        };
+        let Ok(actual) = sha256_of(&file) else {
+            return;
+        };
+        if actual.eq_ignore_ascii_case(&package.sha256) {
+            if std::fs::remove_file(&package.path).is_err() {
+                return;
+            }
+            removed.push(package.path.clone());
         }
-        removed.push(package.path.clone());
     }
     if std::fs::remove_file(&owned.receipt).is_ok() {
         removed.push(owned.receipt.clone());
@@ -736,6 +758,51 @@ pub fn new_staging_dir(root: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
+/// Staging folders a job in this process is still filling. A cleanup can run
+/// at the same time, after Windows reported a version installed from
+/// somewhere else, and must not take the folder away from the job.
+static STAGING_IN_USE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn staging_in_use() -> MutexGuard<'static, Vec<PathBuf>> {
+    STAGING_IN_USE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The staging folder of one running job. Cleanups leave it alone; it is
+/// removed when the job ends without having saved a package from it.
+pub struct Staging(PathBuf);
+
+impl Staging {
+    pub fn new(root: &Path) -> std::io::Result<Self> {
+        // Held while the folder is created, so that a cleanup which can see
+        // the folder also finds it listed.
+        let mut in_use = staging_in_use();
+        let dir = new_staging_dir(root)?;
+        in_use.push(dir.clone());
+        Ok(Self(dir))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Leave the folder for a later cleanup instead of removing it now.
+    pub fn leave(mut self) -> PathBuf {
+        let dir = std::mem::take(&mut self.0);
+        std::mem::forget(self);
+        staging_in_use().retain(|used| *used != dir);
+        dir
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        remove_staging_dir(&self.0);
+        staging_in_use().retain(|used| *used != self.0);
+    }
+}
+
 /// `.staging-<pid>-<time>-<attempt>`, exactly as `new_staging_dir` names it.
 fn is_staging_name(name: &str) -> bool {
     name.strip_prefix(STAGING_PREFIX).is_some_and(|rest| {
@@ -771,6 +838,20 @@ pub fn remove_staging_dir(dir: &Path) -> bool {
     !left && std::fs::remove_file(&marker).is_ok() && std::fs::remove_dir(dir).is_ok()
 }
 
+/// Remove a folder no job uses any more, unless some program has a file in
+/// it open. The folder may hold the first name of a saved package, and a
+/// package that is being read keeps both of its names.
+fn remove_idle_staging_dir(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let being_read = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .any(|path| plain_file_len(&path).is_some() && claim_for_removal(&path).is_err());
+    !being_read && remove_staging_dir(dir)
+}
+
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -780,18 +861,32 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// Move `src` to `dest` in one step that the file system refuses when
+/// Give `src` the name `dest` in one step that the file system refuses when
 /// anything already exists at `dest`. Never a check followed by a move that
 /// may overwrite.
 ///
-/// Windows: a rename without `MOVEFILE_REPLACE_EXISTING` (fails with
+/// A hard link, so `src` stays as a second name of the same bytes until a
+/// later [`prune`]. Renaming or deleting `src` opens it for deletion, and on
+/// Windows that has held a freshly downloaded package for 3.5 to 5 minutes,
+/// while a link to it was complete long before (measurements in ADR 0005).
+fn place_new(src: &Path, dest: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(src, dest) {
+        // A volume without hard links: slower at worst, never overwriting.
+        #[cfg(windows)]
+        Err(cause) if cause.kind() != std::io::ErrorKind::AlreadyExists => traced(
+            &format!("无法建立硬链接（{cause}），改用同卷改名"),
+            || rename_new(src, dest),
+        ),
+        placed => placed,
+    }
+}
+
+/// A rename without `MOVEFILE_REPLACE_EXISTING` (fails with
 /// `ERROR_ALREADY_EXISTS`) and without `MOVEFILE_COPY_ALLOWED` (never turns
 /// into a copy; the staging folder sits inside the destination folder, so
-/// this is a same-volume rename). It is a single metadata change: unlike the
-/// earlier hard link plus deletion of the staging name, nothing has to open
-/// the large, freshly written file for deletion before the receipt is written.
+/// this is a same-volume rename).
 #[cfg(windows)]
-fn place_new(src: &Path, dest: &Path) -> std::io::Result<()> {
+fn rename_new(src: &Path, dest: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
@@ -823,18 +918,11 @@ fn place_new(src: &Path, dest: &Path) -> std::io::Result<()> {
     })
 }
 
-/// Elsewhere (tests only): `link` refuses an existing `dest` atomically.
-#[cfg(not(windows))]
-fn place_new(src: &Path, dest: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(src, dest)?;
-    let _ = std::fs::remove_file(src);
-    Ok(())
-}
-
-/// Move a verified file from its staging folder into the folder and write its
+/// Place a verified file from its staging folder in the folder and write its
 /// receipt. An earlier copy of the same build the assistant placed is
 /// replaced; a file of the same name it did not place stays untouched and the
-/// next free name is used instead.
+/// next free name is used instead. `staged` usually still exists afterwards
+/// (see [`place_new`]) and is not to be deleted while the user waits.
 pub fn commit(
     root: &Path,
     staged: &Path,
@@ -870,7 +958,7 @@ pub fn commit(
             continue;
         }
         match traced(
-            &format!("成品放置 {name}（同卷改名，不覆盖）"),
+            &format!("成品放置 {name}（硬链接，不覆盖）"),
             || place_new(staged, &dest),
         ) {
             Ok(()) => {}
@@ -972,39 +1060,83 @@ pub fn check_deploy_source(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn prune_where(root: &Path, remove: impl Fn(&VerifiedPackage) -> bool) -> Vec<PathBuf> {
+/// Folders named like the assistant's staging folders that no running job
+/// uses. Listed before anything is deleted: a deletion can take minutes, and
+/// a job started meanwhile is not affected.
+fn idle_staging_dirs(cache: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_staging_name))
+        .map(|entry| entry.path())
+        .collect();
+    let in_use = staging_in_use();
+    dirs.retain(|dir| !in_use.contains(dir));
+    dirs
+}
+
+/// What a finished save leaves in the folder.
+pub struct Saved<'a> {
+    pub package: &'a Path,
+    /// The staging folder still holding the package's first name.
+    pub staging: Option<&'a Path>,
+}
+
+/// Remove the packages and staging folders this assistant created, except
+/// `keep` and the folder of a running job. Anything else in the folder is
+/// left alone.
+pub fn prune(root: &Path, keep: Option<Saved>) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     let Some(cache) = plain_cache_dir(root) else {
         return removed;
     };
+    let package = keep.as_ref().map(|saved| saved.package);
+    let staging = keep.as_ref().and_then(|saved| saved.staging);
+    let idle = idle_staging_dirs(&cache);
     for owned in owned_packages(&cache) {
-        if remove(&owned.package) {
+        if Some(owned.package.path.as_path()) != package {
             remove_owned(&owned, &mut removed);
         }
     }
-    if let Ok(entries) = std::fs::read_dir(&cache) {
-        for entry in entries.filter_map(|entry| entry.ok()) {
-            let path = entry.path();
-            if entry.file_name().to_str().is_some_and(is_staging_name) && remove_staging_dir(&path)
-            {
-                removed.push(path);
-            }
+    for dir in idle {
+        if Some(dir.as_path()) != staging && remove_idle_staging_dir(&dir) {
+            removed.push(dir);
         }
     }
     let _ = std::fs::remove_dir(&cache);
     removed
 }
 
-/// Remove the packages and staging folders this assistant created, except
-/// `keep`. Anything else in the folder is left alone.
-pub fn prune(root: &Path, keep: Option<&Path>) -> Vec<PathBuf> {
-    prune_where(root, |package| Some(package.path.as_path()) != keep)
-}
-
 /// Remove the assistant's packages Windows already has (not newer than
-/// `registered`), after the user's install took effect.
+/// `registered`), after the user's install took effect. While a newer one
+/// stays, the staging folders stay too: one of them may hold its first name,
+/// and a deletion Windows holds up there would get in the way of installing
+/// it ([`open_locked`] shares the file with readers only).
 pub fn prune_installed(root: &Path, registered: &str) -> Vec<PathBuf> {
-    prune_where(root, |package| !is_newer(&package.version, registered))
+    let mut removed = Vec::new();
+    let Some(cache) = plain_cache_dir(root) else {
+        return removed;
+    };
+    // Listed first: a job that ended before this has its receipt in place, so
+    // its package counts as newer below; one that ends later is not listed.
+    let idle = idle_staging_dirs(&cache);
+    let (newer, installed): (Vec<_>, Vec<_>) = owned_packages(&cache)
+        .into_iter()
+        .partition(|owned| is_newer(&owned.package.version, registered));
+    for owned in &installed {
+        remove_owned(owned, &mut removed);
+    }
+    if newer.is_empty() {
+        for dir in idle {
+            if remove_idle_staging_dir(&dir) {
+                removed.push(dir);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&cache);
+    removed
 }
 
 /// Copy a package the user picked (for example from IT) into a staging
@@ -1086,6 +1218,10 @@ const ACCESS_DENIED: u32 = hresult_from_win32(5);
 const INSTALL_PACKAGE_DOWNGRADE: u32 = hresult_from_win32(15622);
 const INSTALL_OUT_OF_DISK_SPACE: u32 = hresult_from_win32(15604);
 const DISK_FULL: u32 = hresult_from_win32(112);
+/// The shell has no handler registered for the file type.
+const NO_ASSOCIATION: u32 = hresult_from_win32(1155);
+/// E_APPLICATION_NOT_REGISTERED, from app activation.
+const APPLICATION_NOT_REGISTERED: u32 = 0x8027_0254;
 
 /// Classify HRESULTs from App Installer activation and package deployment.
 pub fn classify_install_error(code: u32) -> InstallBlock {
@@ -1100,6 +1236,7 @@ pub fn classify_install_error(code: u32) -> InstallBlock {
         ACCESS_DENIED => InstallBlock::NeedsAdmin,
         INSTALL_PACKAGE_DOWNGRADE => InstallBlock::Downgrade,
         INSTALL_OUT_OF_DISK_SPACE | DISK_FULL => InstallBlock::DiskFull,
+        NO_ASSOCIATION | APPLICATION_NOT_REGISTERED => InstallBlock::Unavailable,
         _ => InstallBlock::Other,
     }
 }
@@ -1107,9 +1244,9 @@ pub fn classify_install_error(code: u32) -> InstallBlock {
 pub fn install_block_message(block: InstallBlock, code: u32) -> String {
     match block {
         InstallBlock::Cancelled => "已取消，Windows 没有安装".into(),
-        InstallBlock::InUse => {
-            "ChatGPT 正在运行。请完全退出它（包括托盘图标）后再安装".into()
-        }
+        InstallBlock::InUse => format!(
+            "Windows 提示旧版仍有程序在运行（0x{code:08X}），没有安装。已校验的安装包仍保留"
+        ),
         InstallBlock::Policy => format!(
             "Windows 策略阻止了安装（0x{code:08X}）。已校验的安装包仍保留，可交给 IT 安装"
         ),
@@ -1118,6 +1255,9 @@ pub fn install_block_message(block: InstallBlock, code: u32) -> String {
         }
         InstallBlock::Downgrade => "Windows 中已有更高版本，没有安装这个较低版本".into(),
         InstallBlock::DiskFull => "磁盘空间不足，Windows 没有安装".into(),
+        InstallBlock::Unavailable if code != 0 => format!(
+            "Windows 无法用应用安装程序（App Installer）打开安装包（0x{code:08X}）。已校验的安装包仍保留，可改用其他安装方式或交给 IT 安装"
+        ),
         InstallBlock::Unavailable => {
             "这台电脑没有可用的 Windows 应用安装程序（App Installer）。已校验的安装包仍保留，可交给 IT 安装".into()
         }
@@ -1125,8 +1265,26 @@ pub fn install_block_message(block: InstallBlock, code: u32) -> String {
     }
 }
 
+/// Shell verb for opening a package file with App Installer's registration:
+/// the registration's default verb when it is `open` or `Install`, else
+/// `open`, else `Install`, in the registry's spelling. Other verbs App
+/// Installer may register are never used.
+pub fn app_installer_verb(default: Option<&str>, verbs: &[String]) -> Option<String> {
+    let registered = |name: &str| {
+        verbs
+            .iter()
+            .find(|verb| verb.eq_ignore_ascii_case(name))
+            .cloned()
+    };
+    default
+        .filter(|verb| verb.eq_ignore_ascii_case("open") || verb.eq_ignore_ascii_case("install"))
+        .and_then(registered)
+        .or_else(|| registered("open"))
+        .or_else(|| registered("install"))
+}
+
 /// The manifest declares an application with this `Id` (used to confirm the
-/// App Installer entry before activating it).
+/// App Installer entry before opening files with it).
 pub fn declares_application(xml: &str, id: &str) -> bool {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
@@ -1355,10 +1513,11 @@ mod tests {
         assert!(folder.is_dir());
         assert_eq!(std::fs::read(&staged).unwrap(), b"assistant");
 
-        // A free name: moved, not copied.
+        // A free name: the file is there, and removing its first name later
+        // does not take it away.
         let free = dir.join("OpenAI.Codex (2).msix");
         place_new(&staged, &free).unwrap();
-        assert!(!staged.exists());
+        let _ = std::fs::remove_file(&staged);
         assert_eq!(std::fs::read(&free).unwrap(), b"assistant");
         assert_eq!(std::fs::read(&theirs).unwrap(), b"it department");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1376,5 +1535,59 @@ mod tests {
         assert_eq!(classify_install_error(0x80073D06), InstallBlock::Downgrade);
         assert_eq!(classify_install_error(0x80073CF4), InstallBlock::DiskFull);
         assert_eq!(classify_install_error(0x80073CF9), InstallBlock::Other);
+        assert_eq!(
+            classify_install_error(0x80270254),
+            InstallBlock::Unavailable
+        );
+        assert_eq!(
+            classify_install_error(0x80070483),
+            InstallBlock::Unavailable
+        );
+    }
+
+    #[test]
+    fn install_messages_name_the_windows_code_without_blaming_chatgpt() {
+        let in_use = install_block_message(InstallBlock::InUse, 0x80073D02);
+        assert!(in_use.contains("0x80073D02"), "{in_use}");
+        assert!(!in_use.contains("ChatGPT 正在运行"), "{in_use}");
+        let refused = install_block_message(InstallBlock::Unavailable, 0x80270254);
+        assert!(refused.contains("0x80270254"), "{refused}");
+        assert!(!install_block_message(InstallBlock::Unavailable, 0).contains("0x"));
+    }
+
+    #[test]
+    fn app_installer_opens_files_with_open_or_install_only() {
+        let verbs = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        // Registry seen with App Installer 1.30: both verbs, default "open".
+        assert_eq!(
+            app_installer_verb(Some("open"), &verbs(&["Install", "open"])).as_deref(),
+            Some("open")
+        );
+        assert_eq!(
+            app_installer_verb(Some("Install"), &verbs(&["open", "Install"])).as_deref(),
+            Some("Install")
+        );
+        assert_eq!(
+            app_installer_verb(None, &verbs(&["Install", "Open"])).as_deref(),
+            Some("Open")
+        );
+        assert_eq!(
+            app_installer_verb(Some(""), &verbs(&["install"])).as_deref(),
+            Some("install")
+        );
+        // A default that is not registered, or not an opening verb, is skipped.
+        assert_eq!(
+            app_installer_verb(Some("edit"), &verbs(&["edit", "Install"])).as_deref(),
+            Some("Install")
+        );
+        assert_eq!(
+            app_installer_verb(Some("open"), &verbs(&["Install"])).as_deref(),
+            Some("Install")
+        );
+        assert_eq!(
+            app_installer_verb(Some("runas"), &verbs(&["runas", "print"])),
+            None
+        );
+        assert_eq!(app_installer_verb(None, &[]), None);
     }
 }

@@ -31,7 +31,7 @@ pub enum ElevatedDeploy {
     /// UAC was declined or the helper could not start; nothing ran.
     NotStarted(String),
     /// Windows' package manager returned; `code` 0 means it reported success.
-    Finished { code: u32, text: String },
+    Finished(DeployReport),
 }
 
 pub trait PackageEnv {
@@ -265,22 +265,6 @@ const RESOLVE_ATTEMPTS: usize = 3;
 const RESOLVE_RETRY_DELAY: Duration = Duration::from_secs(3);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
-struct Staging(PathBuf);
-
-impl Staging {
-    fn new(root: &Path) -> Result<Self, Stop> {
-        pkg::new_staging_dir(root)
-            .map(Self)
-            .map_err(|cause| fail(format!("无法创建临时文件夹：{cause}")))
-    }
-}
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        pkg::remove_staging_dir(&self.0);
-    }
-}
-
 fn check_cancel(cancel: &AtomicBool) -> Result<(), Stop> {
     if cancel.load(Ordering::SeqCst) {
         Err(Stop::Cancelled)
@@ -334,14 +318,15 @@ fn prepare_inner(
     }
     check_cancel(cancel)?;
 
-    let staging = Staging::new(root)?;
+    let staging =
+        pkg::Staging::new(root).map_err(|cause| fail(format!("无法创建临时文件夹：{cause}")))?;
     let staged = match source {
-        PackageSource::Download => download(&staging.0, &expect, env, cancel, publish)?,
+        PackageSource::Download => download(staging.path(), &expect, env, cancel, publish)?,
         PackageSource::LocalFile { path } => {
             let message = "正在复制所选安装包（原文件不会改动）";
             publish(PackageEvent::working(PackagePhase::Copying, message));
             let mut progress = throttled(PackagePhase::Copying, message, cancel, publish);
-            pkg::copy_into(path, &staging.0, &mut progress).map_err(|cause| {
+            pkg::copy_into(path, staging.path(), &mut progress).map_err(|cause| {
                 if cancel.load(Ordering::SeqCst) {
                     Stop::Cancelled
                 } else {
@@ -363,6 +348,7 @@ fn prepare_inner(
     let now = read_registered(env)?;
     if let Some(current) = now.as_deref() {
         if !pkg::is_newer(&verified.version, current) {
+            drop(staging);
             pkg::prune(root, None);
             return Ok(PackageEvent::not_needed(current));
         }
@@ -376,9 +362,24 @@ fn prepare_inner(
         || pkg::commit(root, &staged, &verified),
     )
     .map_err(|cause| fail(format!("无法保存已校验的安装包：{cause}")))?;
-    pkg::traced("清理临时文件夹", || drop(staging));
+    // The saved file keeps its first name in the staging folder for now.
+    // Deleting that name is what Windows has held for minutes, so it waits
+    // for a cleanup nobody is waiting for: after the update, before the next
+    // package or when uninstalling.
+    let leftover = if staged.exists() {
+        Some(staging.leave())
+    } else {
+        drop(staging);
+        None
+    };
     pkg::traced("清理助手其他旧安装包", || {
-        pkg::prune(root, Some(&stored.path))
+        pkg::prune(
+            root,
+            Some(pkg::Saved {
+                package: &stored.path,
+                staging: leftover.as_deref(),
+            }),
+        )
     });
     // A cancel pressed while the file was being saved is still honored,
     // instead of being answered with "ready".
@@ -500,6 +501,15 @@ pub fn forget_installed(root: &Path, env: &dyn PackageEnv) -> Vec<PathBuf> {
     }
 }
 
+/// What was stopped for the switch, by whether it runs again. Read back
+/// from Windows after the update, whatever its result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovery {
+    pub restored: Vec<String>,
+    /// Not running again, each with what the user can do.
+    pub unrestored: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum InstallResult {
@@ -510,6 +520,7 @@ pub enum InstallResult {
         baseline: Option<String>,
         target: String,
         message: String,
+        recovery: Recovery,
     },
     /// Cancelled, refused or not possible here; nothing was installed and the
     /// verified file stays for another try or for IT.
@@ -517,6 +528,7 @@ pub enum InstallResult {
         method: InstallMethod,
         block: InstallBlock,
         message: String,
+        recovery: Recovery,
     },
     AlreadyCurrent {
         version: String,
@@ -577,16 +589,20 @@ pub fn install(root: &Path, method: InstallMethod, env: &dyn PackageEnv) -> Inst
         };
     }
 
-    let blocked = |block: InstallBlock, message: String| InstallResult::Blocked {
-        method,
-        block,
-        message,
-    };
-    let handed_over = |message: &str| InstallResult::HandedOver {
+    let blocked_after =
+        |block: InstallBlock, message: String, recovery: Recovery| InstallResult::Blocked {
+            method,
+            block,
+            message,
+            recovery,
+        };
+    let blocked = |block, message| blocked_after(block, message, Recovery::default());
+    let handed_over = |message: &str, recovery: Recovery| InstallResult::HandedOver {
         method,
         baseline: registered.clone(),
         target: ready.version.clone(),
         message: message.into(),
+        recovery,
     };
     match method {
         InstallMethod::AppInstaller => {
@@ -598,7 +614,8 @@ pub fn install(root: &Path, method: InstallMethod, env: &dyn PackageEnv) -> Inst
             }
             match env.launch_app_installer(&ready.path) {
                 Ok(()) => handed_over(
-                    "请在 Windows 安装窗口中核对发布者和版本后确认。完成后回到这里，助手会读取 Windows 中的实际版本",
+                    "请在 Windows 安装窗口中核对发布者和版本后确认，完成后助手会自动读取实际版本",
+                    Recovery::default(),
                 ),
                 Err(code) => {
                     let block = pkg::classify_install_error(code);
@@ -618,16 +635,25 @@ pub fn install(root: &Path, method: InstallMethod, env: &dyn PackageEnv) -> Inst
                     InstallBlock::Cancelled,
                     format!("没有获得管理员权限，未安装（{detail}）"),
                 ),
-                Ok(ElevatedDeploy::Finished { code: 0, .. }) => {
-                    handed_over("Windows 已处理安装，正在读取实际版本")
+                Ok(ElevatedDeploy::Finished(report)) if report.code == 0 => {
+                    handed_over("Windows 已处理安装，正在读取实际版本", report.recovery)
                 }
-                Ok(ElevatedDeploy::Finished { code, text }) => {
-                    let block = pkg::classify_install_error(code);
-                    let mut message = pkg::install_block_message(block, code);
-                    if !text.trim().is_empty() && block == InstallBlock::Other {
-                        message.push_str(&format!("：{}", text.trim()));
+                Ok(ElevatedDeploy::Finished(report)) => {
+                    let block = if report.cancelled {
+                        InstallBlock::Cancelled
+                    } else {
+                        pkg::classify_install_error(report.code)
+                    };
+                    // Which programs were in use and how the wait ended, as the
+                    // administrator helper saw them.
+                    if let Some(message) = report.in_use {
+                        return blocked_after(block, message, report.recovery);
                     }
-                    blocked(block, message)
+                    let mut message = pkg::install_block_message(block, report.code);
+                    if !report.text.trim().is_empty() && block == InstallBlock::Other {
+                        message.push_str(&format!("：{}", report.text.trim()));
+                    }
+                    blocked_after(block, message, report.recovery)
                 }
                 Err(message) => InstallResult::Rejected { message },
             }
@@ -643,6 +669,10 @@ pub struct DeployRequest {
     pub path: PathBuf,
     pub sha256: String,
     pub user_sid: String,
+    /// The assistant window waiting for the result. While programs keep the
+    /// package in use, the helper stops waiting once this process is gone.
+    #[serde(default)]
+    pub launcher_pid: u32,
 }
 
 /// What Windows' package manager said, returned by the elevated helper.
@@ -651,6 +681,43 @@ pub struct DeployRequest {
 pub struct DeployReport {
     pub code: u32,
     pub text: String,
+    /// Windows reported the package in use (0x80073D02): the programs found
+    /// running with its identity and how the wait for them ended.
+    #[serde(default)]
+    pub in_use: Option<String>,
+    /// The user stopped waiting for those programs; nothing was installed.
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub recovery: Recovery,
+}
+
+impl DeployReport {
+    /// Windows' answer without an in-use wait.
+    pub fn windows(code: u32, text: impl Into<String>) -> Self {
+        Self {
+            code,
+            text: text.into(),
+            in_use: None,
+            cancelled: false,
+            recovery: Recovery::default(),
+        }
+    }
+}
+
+impl From<crate::package_in_use::Outcome> for DeployReport {
+    fn from(outcome: crate::package_in_use::Outcome) -> Self {
+        Self {
+            code: outcome.code,
+            text: outcome.text,
+            in_use: outcome.in_use,
+            cancelled: outcome.cancelled,
+            recovery: Recovery {
+                restored: outcome.restored,
+                unrestored: outcome.unrestored,
+            },
+        }
+    }
 }
 
 /// Copy the package into `dir` (a folder only administrators can change),
@@ -662,12 +729,12 @@ pub fn verified_copy(
     sha256: &str,
     expect: &Expectation,
     signature: &dyn SignatureCheck,
-) -> Result<PathBuf, String> {
+) -> Result<VerifiedPackage, String> {
     let copy =
         pkg::copy_into(src, dir, &mut |_, _| Ok(())).map_err(|cause| format!("{cause:#}"))?;
     let verified = pkg::verify_file(&copy, expect, signature).map_err(|r| r.message())?;
     if !verified.sha256.eq_ignore_ascii_case(sha256) {
         return Err("安装包与助手校验过的文件不一致，已停止".into());
     }
-    Ok(copy)
+    Ok(verified)
 }

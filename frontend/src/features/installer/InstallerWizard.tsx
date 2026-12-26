@@ -285,7 +285,7 @@ export function InstallerWizard({ controller }: { controller: ReadyAppController
             <p className="success-text">已设置官方安装</p>
             {installEvent?.version ? (
               <p className="muted">
-                {official?.productName ?? "ChatGPT"} {installEvent.version} 由 Windows 管理。有新版时助手会提示，下载校验后交给 Windows 更新。
+                {official?.productName ?? "ChatGPT"} {installEvent.version} 由 Windows 管理。有新版时，在助手或 ChatGPT 中都可以更新。
               </p>
             ) : null}
             <code>{controller.officialSetupRoot}</code>
@@ -539,7 +539,10 @@ function OfficialRootField({ controller }: { controller: ReadyAppController }) {
   } = controller;
   const input = officialRootInput ?? "";
   const check = officialRootCheck.input === input ? officialRootCheck : null;
-  const packageBusy = officialPackage.event?.kind === "working" || officialPackage.installing !== null;
+  const packageBusy =
+    controller.officialFlow !== null ||
+    officialPackage.event?.kind === "working" ||
+    officialPackage.installing !== null;
   const offerDefault = input !== installerDefaults.officialRoot && check?.kind !== "checking";
 
   let note: ReactNode = null;
@@ -603,9 +606,7 @@ function OfficialRootField({ controller }: { controller: ReadyAppController }) {
 function OfficialStep({ controller }: { controller: ReadyAppController }) {
   const {
     installForm,
-    officialBusy,
     officialConflicts,
-    officialFeedback,
     patchInstallForm,
     runtime
   } = controller;
@@ -625,7 +626,7 @@ function OfficialStep({ controller }: { controller: ReadyAppController }) {
             <CheckCircle2 aria-hidden="true" size={18} />
             <div className="official-summary-copy">
               <strong>{official.productName} {official.version}</strong>
-              <span>由 Windows 管理，直接使用，不重复下载。有新版时助手从微软官方下载、校验，交给 Windows 原地更新。</span>
+              <span>由 Windows 管理，直接使用，不重复下载。有新版时可在助手中一键更新。</span>
             </div>
           </div>
           <OfficialRootField controller={controller} />
@@ -658,26 +659,13 @@ function OfficialStep({ controller }: { controller: ReadyAppController }) {
           <p className="muted">
             {officialError
               ? "暂时无法读取 Windows 应用注册信息。可以稍后重新检测，或先准备好安装包。"
-              : "Windows 中还没有 ChatGPT。助手可以下载并校验微软原始安装包，再由你在 Windows 安装窗口中确认。"}
+              : "Windows 中还没有 ChatGPT。装好后即可完成设置。"}
           </p>
           {officialError ? <p className="fine-print">{officialError}</p> : null}
           <OfficialRootField controller={controller} />
-          <OfficialPackageCard controller={controller} target={null} />
-          <div className="official-actions">
-            <button
-              className="button secondary"
-              disabled={officialBusy}
-              onClick={() => void controller.confirmOfficialInstall()}
-              type="button"
-            >
-              重新检测
-            </button>
-          </div>
+          <OfficialPackageCard controller={controller} />
         </>
       )}
-      {officialFeedback && !official ? (
-        <span className="inline-status" role="status">{officialFeedback.message}</span>
-      ) : null}
     </section>
   );
 }

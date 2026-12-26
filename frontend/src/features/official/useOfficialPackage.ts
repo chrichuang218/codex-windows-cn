@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AppBridge,
   OfficialInstallMethod,
+  OfficialInstallProgress,
   OfficialInstallResult,
   OfficialPackageEvent,
   OfficialPackageSource
@@ -29,6 +30,16 @@ function startingEvent(): OfficialPackageEvent {
 }
 
 /**
+ * How this computer installs a verified package: the administrator helper
+ * where elevating keeps the account, since only it can release what is in
+ * use and give it back; otherwise App Installer. `null` leaves it to IT.
+ */
+export function officialInstallMethod(event: OfficialPackageEvent): OfficialInstallMethod | null {
+  if (event.canElevate) return "elevated";
+  return event.appInstaller ? "appInstaller" : null;
+}
+
+/**
  * Download/verify job for the official package. Backend events drive the
  * state; polling while a job runs covers events lost on the way. Installing
  * only hands the verified file to Windows: the caller confirms the result
@@ -42,8 +53,6 @@ export function useOfficialPackage(bridge: AppBridge, enabled: boolean, root: st
   const [event, setEvent] = useState<OfficialPackageEvent | null>(null);
   const [installing, setInstalling] = useState<OfficialInstallMethod | null>(null);
   const [error, setError] = useState<string | null>(null);
-  /** Windows got the file at least once; offer the other ways after that. */
-  const [attempted, setAttempted] = useState(false);
   /** The file dialog is open; a second click must not open another one. */
   const [picking, setPicking] = useState(false);
   /**
@@ -51,6 +60,15 @@ export function useOfficialPackage(bridge: AppBridge, enabled: boolean, root: st
    * check) cannot always stop at once; the job reports "cancelled" itself.
    */
   const [cancelling, setCancelling] = useState(false);
+  /**
+   * The administrator install while it runs. Null at first: Windows still
+   * asks for permission.
+   */
+  const [installProgress, setInstallProgress] = useState<OfficialInstallProgress | null>(null);
+  /** A cancel came after the switch had begun: the update goes on. */
+  const [cancelTooLate, setCancelTooLate] = useState(false);
+  /** The user chose not to wait for ChatGPT's work or its question. */
+  const [interrupting, setInterrupting] = useState(false);
 
   const currentRoot = useRef(root);
   currentRoot.current = root;
@@ -70,7 +88,6 @@ export function useOfficialPackage(bridge: AppBridge, enabled: boolean, root: st
   useEffect(() => {
     setEvent(null);
     setError(null);
-    setAttempted(false);
     if (enabled) void refresh();
   }, [enabled, refresh]);
 
@@ -91,14 +108,74 @@ export function useOfficialPackage(bridge: AppBridge, enabled: boolean, root: st
     return () => window.clearInterval(timer);
   }, [bridge, root, working]);
 
+  // The install call returns only when the helper ends; its progress is
+  // polled from the backend meanwhile.
+  const elevating = installing === "elevated";
+  useEffect(() => {
+    if (!elevating) {
+      setInstallProgress(null);
+      setCancelTooLate(false);
+      setInterrupting(false);
+      return;
+    }
+    let active = true;
+    const read = () => {
+      void bridge
+        .getOfficialInstallProgress()
+        .then((next) => {
+          // Null after a step only means that the helper just ended.
+          if (active && next) setInstallProgress(next);
+        })
+        .catch(() => {});
+    };
+    read();
+    const timer = window.setInterval(read, POLL_INTERVAL_MS);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [bridge, elevating]);
+
+  /**
+   * Cancel the administrator install. Only the answer tells whether it was in
+   * time: the switch can begin in the moment of the click.
+   */
+  const cancelInstall = async () => {
+    const update = (next: Partial<OfficialInstallProgress>) =>
+      setInstallProgress((current) => (current ? { ...current, ...next } : current));
+    update({ cancelling: true });
+    try {
+      const inTime = await bridge.cancelOfficialInstall();
+      if (!inTime) update({ cancelling: false, cancellable: false });
+      setCancelTooLate(!inTime);
+    } catch (cause) {
+      update({ cancelling: false });
+      setError(errorMessage(cause, "无法取消"));
+    }
+  };
+
+  /** End ChatGPT now although it works on something or asks something. */
+  const interruptApp = async () => {
+    setInterrupting(true);
+    try {
+      if (!(await bridge.interruptOfficialApp())) setInterrupting(false);
+    } catch (cause) {
+      setInterrupting(false);
+      setError(errorMessage(cause, "无法结束应用"));
+    }
+  };
+
+  /** False when the job could not start; the reason is in `error`. */
   const start = async (source: OfficialPackageSource) => {
     setError(null);
     setEvent(startingEvent());
     try {
       await bridge.startOfficialPackage(source, root);
+      return true;
     } catch (cause) {
       setEvent(null);
       setError(errorMessage(cause, "无法开始处理安装包"));
+      return false;
     }
   };
 
@@ -137,7 +214,6 @@ export function useOfficialPackage(bridge: AppBridge, enabled: boolean, root: st
     setError(null);
     try {
       const result = await bridge.installOfficialPackage(method, root);
-      if (result.kind === "handedOver" || result.kind === "blocked") setAttempted(true);
       if (result.kind === "rejected" || result.kind === "alreadyCurrent") void refresh();
       return result;
     } catch (cause) {
@@ -161,7 +237,6 @@ export function useOfficialPackage(bridge: AppBridge, enabled: boolean, root: st
    * the assistant's own files go; reading the status never deletes anything.
    */
   const finish = useCallback(() => {
-    setAttempted(false);
     void bridge
       .forgetInstalledOfficialPackages(root)
       .catch(() => {})
@@ -169,15 +244,19 @@ export function useOfficialPackage(bridge: AppBridge, enabled: boolean, root: st
   }, [bridge, refresh, root]);
 
   return {
-    attempted,
     cancel,
+    cancelInstall,
     cancelling,
+    cancelTooLate,
     download,
     error,
     event,
     finish,
     install,
     installing,
+    installProgress,
+    interruptApp,
+    interrupting,
     openFolder,
     picking,
     pickLocal,

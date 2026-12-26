@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "codex-windows-cn"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "directories",
@@ -354,6 +354,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "thiserror 2.0.18",
+ "toml 1.1.2+spec-1.1.0",
  "windows 0.58.0",
  "zip",
 ]
